@@ -10,6 +10,7 @@ from bungalo.config import BungaloConfig
 from bungalo.config.config import (
     MediaIngestConfig,
     MediaIngestTranscodeConfig,
+    PostgresBackup,
     PowerConfig,
     RootConfig,
     SyncPair,
@@ -103,6 +104,7 @@ def test_secrets_and_mounts(tmp_path, configured, monkeypatch):
         assert "--security-opt=no-new-privileges" in args and "--read-only" in args
         assert args[args.index("--user") + 1] == "123:456"
         assert all("docker.sock" not in v and "/root/.bungalo" not in v for v in args)
+        assert not any("/restore" in arg for arg in args)
         assert ("--device" in args) == (role == "ups")
         assert args[args.index("--network") + 1] == (
             "none" if role == "web" else "bungalo-egress"
@@ -133,6 +135,44 @@ def test_worker_matches_endpoint_type_and_nickname(tmp_path, configured: Bungalo
     assert [e.nickname for e in worker.endpoints.sftp] == ["backup"]
     assert not (directory / "sftp-1-key_file").exists()
     assert not (directory / "sftp-1-known_hosts_file").exists()
+
+
+def test_postgres_worker_access(tmp_path, configured: BungaloConfig, monkeypatch):
+    configured.endpoints.b2.append(
+        B2Endpoint(nickname="offsite", key_id="key", application_key=SecretStr("test"))
+    )
+    configured.backups.sync = [
+        SyncPair.model_validate(dict(src="nas:disk://storage", dst="b2:offsite://test"))
+    ]
+    configured.backups.postgres = [
+        PostgresBackup.model_validate(
+            dict(
+                name="db",
+                ssh_endpoint="backup",
+                database="app",
+                output="nas:disk://storage/dumps",
+                restore_image="postgres:16",
+                check_sql="SELECT true",
+            )
+        )
+    ]
+    worker = launcher.worker_config(configured, tmp_path / "worker", os.getuid())
+    assert [e.nickname for e in worker.endpoints.sftp] == ["backup"]
+    assert (
+        WorkerConfig.model_validate_json(
+            worker.model_dump_json(context=PRIVATE_WORKER_FILE)
+        )
+        == worker
+    )
+    monkeypatch.setattr(launcher, "identity", lambda role: (123, 456))
+    monkeypatch.setattr(launcher, "ups_device", lambda: Path("/dev/null"))
+    for role in configured.roles:
+        with ExitStack() as stack:
+            args = launcher.command(role, configured, stack)
+        assert all("docker.sock" not in arg for arg in args)
+        assert ("/run/bungalo/restore:/run/bungalo/restore:ro" in args) == (
+            role == Service.WORKER
+        )
 
 
 def test_worker_private_config_round_trip(tmp_path, configured: BungaloConfig):

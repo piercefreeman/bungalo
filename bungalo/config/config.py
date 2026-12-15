@@ -1,6 +1,7 @@
 import re
 from datetime import timedelta
 from ipaddress import IPv4Address, IPv4Network
+from pathlib import PurePosixPath
 from typing import Annotated, Literal, Sequence
 from urllib.parse import urlsplit
 
@@ -69,10 +70,46 @@ class SyncPair(BaseSettings):
     dst: FileLocation
 
 
+class PostgresBackup(BaseModel):
+    name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
+    ssh_endpoint: str
+    database: str = Field(min_length=1, pattern=r"^[^=/\x00\r\n]+$")
+    user: str = Field(default="postgres", min_length=1)
+    container: str | None = Field(default=None, pattern=r"^[\w][\w.-]*$")
+    output: NASPath
+    restore_image: str = Field(pattern=r"^[\w][\w./:@-]*$")
+    check_sql: str = Field(min_length=1)
+    interval: timedelta = Field(default=timedelta(hours=6), gt=timedelta(0))
+    restore_interval: timedelta = Field(default=timedelta(days=7), gt=timedelta(0))
+
+    @property
+    def folder(self) -> PurePosixPath:
+        """Keep each job's archives in a dedicated NAS folder."""
+        return PurePosixPath(self.output.full_path) / self.name
+
+    def mirrors(self, pairs: list[SyncPair]) -> list[str]:
+        """Resolve this folder's rclone path on every covering NAS to B2 sync."""
+        targets = []
+        for pair in pairs:
+            src, dst = pair.src, pair.dst
+            if (
+                isinstance(src, NASPath)
+                and isinstance(dst, B2Path)
+                and src.endpoint_nickname == self.output.endpoint_nickname
+                and self.folder.is_relative_to(src.full_path)
+            ):
+                path = PurePosixPath(dst.full_path) / self.folder.relative_to(
+                    src.full_path
+                )
+                targets.append(f"{dst.endpoint_nickname}:{path}")
+        return targets
+
+
 class RemoteBackupConfig(BaseSettings):
     slack_channel: SlackChannel | None = None
     sync: list[SyncPair]
     interval: timedelta = timedelta(hours=6)
+    postgres: list[PostgresBackup] = Field(default_factory=list)
 
 
 class MediaServerMount(BaseModel):
@@ -242,6 +279,32 @@ class WorkerConfig(BaseSettings):
     iphoto: iPhotoBackupConfig | None = None
     endpoints: EndpointConfig = Field(default_factory=EndpointConfig)
     media_ingest: MediaIngestConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_postgres(self):
+        names = set()
+        for job in self.backups.postgres:
+            if job.name.casefold() in names:
+                raise ValueError(f"Duplicate PostgreSQL job name: {job.name}")
+            names.add(job.name.casefold())
+            if not any(e.nickname == job.ssh_endpoint for e in self.endpoints.sftp):
+                raise ValueError(f"Unknown PostgreSQL SSH endpoint: {job.ssh_endpoint}")
+            if job.folder.is_absolute() or ".." in job.folder.parts:
+                raise ValueError("PostgreSQL output must stay within the NAS share")
+            for pair in self.backups.sync:
+                if (
+                    isinstance(pair.dst, NASPath)
+                    and pair.dst.endpoint_nickname == job.output.endpoint_nickname
+                    and job.folder.is_relative_to(pair.dst.full_path)
+                ):
+                    raise ValueError(
+                        "A sync destination could erase PostgreSQL backups"
+                    )
+            if not job.mirrors(self.backups.sync):
+                raise ValueError(
+                    f"PostgreSQL job {job.name} needs a NAS to B2 sync covering its output"
+                )
+        return self
 
     @model_validator(mode="after")
     def _validate_media_ingest_endpoint(self):

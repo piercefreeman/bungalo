@@ -5,6 +5,7 @@ from tomllib import loads as toml_loads
 from click import group
 
 from bungalo.backups.iphoto import run_iphoto_backup
+from bungalo.backups.postgres import run_postgres_backups
 from bungalo.backups.remote import run_remote_backup
 from bungalo.config import BungaloConfig
 from bungalo.constants import DEFAULT_CONFIG_FILE
@@ -54,6 +55,13 @@ async def remote_backup():
     """Sync configured paths between SFTP servers, NAS shares, and backup storage."""
     config = get_config()
     await run_remote_backup(config)
+
+
+@cli.command()
+@async_to_sync
+async def postgres_backup():
+    """Schedule PostgreSQL dumps and restore checks against the B2 mirrors."""
+    await run_postgres_backups(get_config())
 
 
 @cli.command()

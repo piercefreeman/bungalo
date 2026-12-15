@@ -11,6 +11,7 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from bungalo import ipc
+from bungalo.backups import postgres
 from bungalo.backups.nas import mount_smb
 from bungalo.config import BungaloConfig
 from bungalo.config.config import (
@@ -80,10 +81,11 @@ def worker_config(config: BungaloConfig, directory: Path, uid: int) -> WorkerCon
             photos.encrypt_key = None
             endpoints.nas.append(photos)
 
+    ssh_endpoints = {job.ssh_endpoint for job in config.backups.postgres}
+    if ingest:
+        ssh_endpoints.add(ingest.ssh_endpoint)
     for i, sftp in enumerate(config.endpoints.sftp):
-        if not used_for_backup(sftp) and not (
-            ingest and sftp.nickname == ingest.ssh_endpoint
-        ):
+        if not used_for_backup(sftp) and sftp.nickname not in ssh_endpoints:
             continue
         endpoint = sftp.model_copy()
         endpoint.key_file = stage_sftp_file(
@@ -222,6 +224,8 @@ def command(role: Role, config: BungaloConfig, stack: ExitStack) -> list[str]:
     if role == Service.POWER:
         home = str(PRIVATE)
     if role == Service.WORKER:
+        if config.backups.postgres:
+            options.extend(["-v", f"{postgres.RESTORE_DIR}:{postgres.RESTORE_DIR}:ro"])
         if config.root.dashboard_clients:
             options.extend(
                 ["-e", f"BUNGALO_DASHBOARD_URL=http://{config.root.self_ip}:{PORT}"]
@@ -346,6 +350,12 @@ async def main(config: BungaloConfig):
         path.mkdir(mode=0o755, exist_ok=True)
         if name != "launcher":
             os.chown(path, *identity(name))
+    if config.backups.postgres:
+        postgres.RESTORE_DIR.mkdir(mode=0o755, exist_ok=True)
+        for job in config.backups.postgres:
+            tasks.append(
+                supervise(f"restore {job.name}", partial(postgres.serve_restores, job))
+            )
     for role in roles:
         tasks.append(supervise(role, partial(workload, role, config)))
     if config.media_server:

@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 from bungalo import ipc
 from bungalo.backups.iphoto import run_iphoto_backup
+from bungalo.backups.postgres import run_postgres_backups
 from bungalo.backups.remote import run_remote_backup
 from bungalo.backups.validation import run_validation
 from bungalo.config.config import PowerConfig, RootConfig, UpsConfig, WorkerConfig
@@ -71,6 +72,8 @@ async def main():
                 ipc.serve(ipc.RUN / "worker/verify", 22, ipc.verify),
             ]
         )
+        if config.backups.postgres:
+            tasks.append(run_postgres_backups(config))
         if config.iphoto:
             tasks.append(run_iphoto_backup(config, output=Path("/photos")))
         if config.media_ingest:
