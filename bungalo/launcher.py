@@ -1,21 +1,28 @@
 """Trusted DinD supervisor. Only fixed workload definitions reach Docker."""
 
 import asyncio
-import json
 import os
 import pwd
 import stat
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
-from typing import Any
 
 from pydantic import SecretStr
 
 from bungalo import ipc
 from bungalo.backups.nas import mount_smb
 from bungalo.config import BungaloConfig
-from bungalo.constants import Role
+from bungalo.config.config import (
+    EndpointConfig,
+    PowerConfig,
+    RootConfig,
+    SlackConfig,
+    UpsConfig,
+    WorkerConfig,
+)
+from bungalo.config.endpoints import PRIVATE_WORKER_FILE
+from bungalo.constants import Role, Service
 from bungalo.logger import LOGGER
 from bungalo.plugins import home_assistant, jellyfin
 
@@ -32,81 +39,87 @@ def private_file(path: Path, contents: bytes, uid: int):
     os.chown(path, uid, -1)
 
 
-def worker_config(config: BungaloConfig, directory: Path, uid: int) -> dict[str, Any]:
-    data = config.model_dump(
-        mode="json", include={"backups", "iphoto", "media_ingest", "slack"}
-    )
-    data["slack"]["app_token"] = ""
+def stage_sftp_file(path: str, name: str, directory: Path, uid: int) -> str:
+    source = Path(path).expanduser().resolve(strict=True)
+    if (
+        source.parent not in (DATA / "ssh", Path("/run/backup-ssh"))
+        or source == DATA / "ssh/ups-known_hosts"
+    ):
+        raise ValueError("SFTP files must be dedicated files under ~/.bungalo/ssh")
+    private_file(directory / name, source.read_bytes(), uid)
+    return str(PRIVATE / name)
+
+
+def worker_config(config: BungaloConfig, directory: Path, uid: int) -> WorkerConfig:
     used = {
         loc.endpoint_nickname
         for pair in config.backups.sync
         for loc in (pair.src, pair.dst)
     }
-    if config.media_ingest:
-        used.add(config.media_ingest.ssh_endpoint)
-        if transcode := config.media_ingest.transcode:
+    ingest = config.media_ingest.model_copy(deep=True) if config.media_ingest else None
+    if ingest:
+        used.add(ingest.ssh_endpoint)
+        if transcode := ingest.transcode:
             template = (
                 Path(transcode.template).expanduser().relative_to(DATA / "media_ingest")
             )
             if ".." in template.parts:
                 raise ValueError("Invalid transcode template")
-            data["media_ingest"]["transcode"]["template"] = str(
-                Path("/state/media_ingest") / template
-            )
-    endpoints = data["endpoints"] = {}
-    for kind in ("nas", "b2", "sftp"):
-        endpoints[kind] = []
-        for i, endpoint in enumerate(getattr(config.endpoints, kind)):
-            photos = (
-                kind == "nas"
-                and config.iphoto
-                and endpoint.nickname == config.iphoto.output.endpoint_nickname
-            )
-            if endpoint.nickname not in used and not photos:
-                continue
-            fields = endpoint.model_dump(mode="json")
-            for k, value in endpoint:
-                if isinstance(value, SecretStr):
-                    fields[k] = (
-                        value.get_secret_value() if endpoint.nickname in used else ""
-                    )
-            if kind == "sftp":
-                for key in ("key_file", "known_hosts_file"):
-                    source = Path(fields[key]).expanduser().resolve(strict=True)
-                    if (
-                        source.parent not in (DATA / "ssh", Path("/run/backup-ssh"))
-                        or source == DATA / "ssh/ups-known_hosts"
-                    ):
-                        raise ValueError(
-                            "SFTP files must be dedicated files under ~/.bungalo/ssh"
-                        )
-                    name = f"sftp-{i}-{key}"
-                    private_file(directory / name, source.read_bytes(), uid)
-                    fields[key] = str(PRIVATE / name)
-            endpoints[kind].append(fields)
-    return data
+            transcode.template = str(Path("/state/media_ingest") / template)
+
+    endpoints = EndpointConfig(
+        b2=[e for e in config.endpoints.b2 if e.nickname in used], nas=[], sftp=[]
+    )
+    for nas in config.endpoints.nas:
+        if nas.nickname in used:
+            endpoints.nas.append(nas)
+        elif config.iphoto and nas.nickname == config.iphoto.output.endpoint_nickname:
+            # The launcher mounts this destination. Only rclone needs NAS credentials.
+            photos = nas.model_copy()
+            photos.password = SecretStr("")
+            photos.encrypt_key = None
+            endpoints.nas.append(photos)
+
+    for i, sftp in enumerate(config.endpoints.sftp):
+        if sftp.nickname not in used:
+            continue
+        endpoint = sftp.model_copy()
+        endpoint.key_file = stage_sftp_file(
+            sftp.key_file, f"sftp-{i}-key_file", directory, uid
+        )
+        endpoint.known_hosts_file = stage_sftp_file(
+            sftp.known_hosts_file, f"sftp-{i}-known_hosts_file", directory, uid
+        )
+        endpoints.sftp.append(endpoint)
+
+    return WorkerConfig(
+        slack=notification_slack(config.slack),
+        backups=config.backups,
+        iphoto=config.iphoto,
+        media_ingest=ingest,
+        endpoints=endpoints,
+    )
+
+
+def notification_slack(slack: SlackConfig) -> SlackConfig:
+    return SlackConfig(channel=slack.channel, bot_token=slack.bot_token, app_token="")
 
 
 def role_config(
     role: Role, config: BungaloConfig, directory: Path, uid: int
-) -> dict[str, Any]:
-    if role == "web":
-        return config.root.model_dump(mode="json")
-    if role == "worker":
+) -> RootConfig | WorkerConfig | UpsConfig | PowerConfig:
+    if role == Service.WEB:
+        return config.root
+    if role == Service.WORKER:
         return worker_config(config, directory, uid)
-    if role not in ("ups", "power"):
+    if role == Service.UPS:
+        return UpsConfig(nut=config.nut, slack=notification_slack(config.slack))
+    if role != Service.POWER:
         raise ValueError("Unknown workload")
-    data = config.model_dump(mode="json", include={"nut"})
-    data["backups"] = {"sync": []}
-    data["slack"] = {"bot_token": "", "app_token": "", "channel": "#unused"}
-    if role == "ups":
-        data["slack"].update(
-            channel=config.slack.channel, bot_token=config.slack.bot_token
-        )
-    elif config.nut.managed_hardware:
+    if config.nut.managed_hardware:
         for name in ("id_rsa", "ssh/ups-known_hosts"):
             private_file(directory / ".bungalo" / name, (DATA / name).read_bytes(), uid)
-    return data
+    return PowerConfig(managed_hardware=config.nut.managed_hardware)
 
 
 def ups_device(sysfs: Path = Path("/sys/bus/usb/devices")) -> Path:
@@ -165,10 +178,10 @@ def photo_directory(config: BungaloConfig, stack: ExitStack, uid: int) -> Path:
 
 
 def identity(role: Role) -> tuple[int, int]:
-    if role == "ups":
+    if role == Service.UPS:
         nut = pwd.getpwnam("nut")
         return nut.pw_uid, nut.pw_gid
-    uid = {"web": 65534, "power": 65532, "worker": 1000}[role]
+    uid = {Service.WEB: 65534, Service.POWER: 65532, Service.WORKER: 1000}[role]
     return uid, uid
 
 
@@ -177,15 +190,15 @@ def command(role: Role, config: BungaloConfig, stack: ExitStack) -> list[str]:
     network = "bungalo-egress"
     home = "/tmp"
     options = []
-    if role == "web":
+    if role == Service.WEB:
         network = "none"
         options.extend(["-v", "/app/frontend/out:/app/frontend/out:ro"])
         options.extend(["-e", f"BUNGALO_NEXT_PORT={PORT}"])
-        for name in ("launcher", "ups", "worker"):
+        for name in ("launcher", Service.UPS, Service.WORKER):
             options.extend(["-v", f"{RUN / name}:{RUN / name}:ro"])
     else:
         options.extend(["-v", f"{RUN / role}:{RUN / role}:rw"])
-    if role == "ups":
+    if role == Service.UPS:
         if config.nut.managed_hardware:
             options.extend(["-v", f"{RUN}/power:{RUN}/power:ro"])
         if config.nut.external:
@@ -204,9 +217,9 @@ def command(role: Role, config: BungaloConfig, stack: ExitStack) -> list[str]:
                     f"/run/nut:uid={uid},gid={gid},mode=0700,nosuid,nodev,noexec",
                 ]
             )
-    if role == "power":
+    if role == Service.POWER:
         home = str(PRIVATE)
-    if role == "worker":
+    if role == Service.WORKER:
         if config.root.dashboard_clients:
             options.extend(
                 ["-e", f"BUNGALO_DASHBOARD_URL=http://{config.root.self_ip}:{PORT}"]
@@ -229,7 +242,7 @@ def command(role: Role, config: BungaloConfig, stack: ExitStack) -> list[str]:
         "run",
         "--rm",
         "--name",
-        f"bungalo-{role}",
+        role.container_name,
         "--network",
         network,
         "--read-only",
@@ -251,7 +264,7 @@ def command(role: Role, config: BungaloConfig, stack: ExitStack) -> list[str]:
         "-e",
         f"HOME={home}",
         "-e",
-        f"USER=bungalo-{role}",
+        f"USER={role.container_name}",
         "-e",
         f"BUNGALO_ROLE={role}",
         "-e",
@@ -272,7 +285,12 @@ async def workload(role: Role, config: BungaloConfig):
     directory = RUN / f"private-{role}"
     directory.mkdir(mode=0o755, exist_ok=True)
     payload = role_config(role, config, directory, uid)
-    private_file(directory / "config.json", json.dumps(payload).encode(), uid)
+    context = PRIVATE_WORKER_FILE if role == Service.WORKER else None
+    private_file(
+        directory / "config.json",
+        payload.model_dump_json(context=context).encode(),
+        uid,
+    )
     stack = ExitStack()
     try:
         args = await asyncio.to_thread(command, role, config, stack)
@@ -310,12 +328,9 @@ async def bluez_proxy():
 
 
 async def main(config: BungaloConfig):
-    roles: list[Role] = ["ups", "worker"]
-    if config.nut.managed_hardware:
-        roles.insert(0, "power")
+    roles = config.roles
     tasks = []
-    if config.root.dashboard_clients and config.root.self_ip:
-        roles.append("web")
+    if Service.WEB in roles and config.root.self_ip:
         tasks.extend(
             [
                 ipc.offer_listener(

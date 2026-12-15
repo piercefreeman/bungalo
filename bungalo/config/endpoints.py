@@ -1,9 +1,30 @@
 from abc import ABC, abstractmethod
+from typing import Annotated
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import (
+    Field,
+    PlainSerializer,
+    SecretStr,
+    SerializationInfo,
+    field_validator,
+)
 from pydantic_settings import BaseSettings
 
 from bungalo.config.paths import B2Path, FileLocation, NASPath, SFTPPath
+
+# Only the private worker file needs cleartext. Keep regular JSON exports masked.
+PRIVATE_WORKER_FILE = object()
+
+
+def _serialize_secret(value: SecretStr, info: SerializationInfo) -> str:
+    return (
+        value.get_secret_value() if info.context is PRIVATE_WORKER_FILE else str(value)
+    )
+
+
+EndpointSecret = Annotated[
+    SecretStr, PlainSerializer(_serialize_secret, when_used="json")
+]
 
 
 class EndpointBase(BaseSettings, ABC):
@@ -20,7 +41,7 @@ class EndpointBase(BaseSettings, ABC):
 
     """
 
-    encrypt_key: SecretStr | None = None
+    encrypt_key: EndpointSecret | None = None
     """
     The key to use for encrypting the data at rest.
     """
@@ -32,7 +53,7 @@ class EndpointBase(BaseSettings, ABC):
 class NASEndpoint(EndpointBase):
     ip_address: str
     username: str
-    password: SecretStr
+    password: EndpointSecret
     domain: str = "WORKGROUP"
 
     def validate_path(self, path: FileLocation) -> bool:
@@ -41,7 +62,7 @@ class NASEndpoint(EndpointBase):
 
 class B2Endpoint(EndpointBase):
     key_id: str
-    application_key: SecretStr
+    application_key: EndpointSecret
 
     def validate_path(self, path: FileLocation) -> bool:
         return isinstance(path, B2Path) and path.endpoint_nickname == self.nickname

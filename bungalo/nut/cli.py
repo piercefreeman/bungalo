@@ -4,7 +4,7 @@ from datetime import timedelta
 from traceback import format_exc
 
 from bungalo.app_manager import AppManager
-from bungalo.config import BungaloConfig
+from bungalo.config.config import UpsConfig
 from bungalo.constants import NUT_SERVER_PORT
 from bungalo.logger import CONSOLE, LOGGER
 from bungalo.nut.battery import UPSMonitor
@@ -21,7 +21,7 @@ async def _notify(slack_client: SlackClient, message: str) -> None:
         LOGGER.exception("UPS notification failed")
 
 
-async def run_ups_monitor(config: BungaloConfig):
+async def run_ups_monitor(config: UpsConfig):
     """Poll local NUT and check client access independently of USB driver ownership."""
     client_manager = ClientManager(
         [
@@ -139,7 +139,7 @@ async def bootstrap_task(
 async def poll_task(
     client_manager: ClientManager,
     slack_client: SlackClient,
-    config: BungaloConfig,
+    config: UpsConfig,
     *,
     app_manager: AppManager | None = None,
     service_name: str = "nut_monitor",

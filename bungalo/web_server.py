@@ -11,6 +11,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from bungalo import ipc
 from bungalo.app_manager import AppManager, TaskNotFoundError
 from bungalo.config.config import RootConfig
+from bungalo.constants import Service
 
 FRONTEND = Path(__file__).resolve().parents[1] / "frontend" / "out"
 router = APIRouter()
@@ -23,7 +24,7 @@ class TaskSubmission(BaseModel):
 @router.get("/api/state")
 async def read_state():
     """Return the service and task snapshot without submitted codes."""
-    if os.environ.get("BUNGALO_ROLE") == "web":
+    if os.environ.get("BUNGALO_ROLE") == Service.WEB:
         return ipc.combined_state()
     return await AppManager.get().get_state()
 
@@ -42,7 +43,7 @@ async def read_task(task_id: str):
 async def submit_task(task_id: str, submission: TaskSubmission):
     """Deliver a response to the workflow awaiting this task."""
     try:
-        if os.environ.get("BUNGALO_ROLE") == "web":
+        if os.environ.get("BUNGALO_ROLE") == Service.WEB:
             code = submission.value.strip()
             if len(code) != 6 or not code.isascii() or not code.isdigit():
                 raise HTTPException(422, "Enter six digits")

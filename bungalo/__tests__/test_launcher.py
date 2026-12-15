@@ -1,12 +1,25 @@
-import json
 import os
 from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 
 from bungalo import launcher
 from bungalo.config import BungaloConfig
+from bungalo.config.config import (
+    MediaIngestConfig,
+    MediaIngestTranscodeConfig,
+    PowerConfig,
+    RootConfig,
+    SyncPair,
+    UpsConfig,
+    WorkerConfig,
+    iPhotoBackupConfig,
+)
+from bungalo.config.endpoints import PRIVATE_WORKER_FILE, B2Endpoint
+from bungalo.config.paths import NASPath
+from bungalo.constants import Service
 
 
 @pytest.fixture
@@ -58,21 +71,33 @@ def configured(tmp_path, monkeypatch):
 def test_secrets_and_mounts(tmp_path, configured, monkeypatch):
     monkeypatch.setattr(launcher, "identity", lambda role: (123, 456))
     monkeypatch.setattr(launcher, "ups_device", lambda: Path("/dev/null"))
-    for role in ("web", "worker", "power", "ups"):
+    assert set(configured.roles) == {
+        Service.WEB,
+        Service.WORKER,
+        Service.POWER,
+        Service.UPS,
+    }
+    for role in configured.roles:
         directory = tmp_path / role
         data = launcher.role_config(role, configured, directory, os.getuid())
-        payload = json.dumps(data)
+        payload = data.model_dump_json(context=PRIVATE_WORKER_FILE)
+        assert "disk-password" not in data.model_dump_json()
         assert "slack-app" not in payload and "unused-password" not in payload
         assert ("slack-bot" in payload) == (role in ("worker", "ups"))
         assert ("disk-password" in payload) == (role == "worker")
         assert (directory / ".bungalo/id_rsa").exists() == (role == "power")
         assert (directory / "sftp-0-key_file").exists() == (role == "worker")
-        if role != "web":
-            BungaloConfig.model_validate_json(payload)
-        else:
-            assert set(data) == {"self_ip", "dashboard_clients"}
+        expected = {
+            Service.WEB: RootConfig,
+            Service.WORKER: WorkerConfig,
+            Service.UPS: UpsConfig,
+            Service.POWER: PowerConfig,
+        }[role]
+        assert type(data) is expected
+        assert expected.model_validate_json(payload) == data
         with ExitStack() as stack:
             args = launcher.command(role, configured, stack)
+        assert args[args.index("--name") + 1] == role.container_name
         assert f"USER=bungalo-{role}" in args
         assert "--privileged" not in args and "--cap-drop=ALL" in args
         assert "--security-opt=no-new-privileges" in args and "--read-only" in args
@@ -87,6 +112,57 @@ def test_secrets_and_mounts(tmp_path, configured, monkeypatch):
                 v.endswith(":ro") for i, v in enumerate(args) if args[i - 1] == "-v"
             )
             assert not any("power" in v for v in args)
+
+
+def test_worker_private_config_round_trip(tmp_path, configured: BungaloConfig):
+    configured.endpoints.b2.append(
+        B2Endpoint(
+            nickname="archive",
+            key_id="test",
+            application_key=SecretStr("b2-secret"),
+            encrypt_key=SecretStr("crypt-secret"),
+        )
+    )
+    configured.backups.sync.append(
+        SyncPair.model_validate(
+            dict(src="nas:disk://storage/files", dst="b2:archive://bucket/data")
+        )
+    )
+    configured.iphoto = iPhotoBackupConfig(
+        username="photos",
+        password="dummy",
+        output=NASPath.model_validate("nas:unused://photos/library"),
+    )
+    configured.endpoints.nas[1].encrypt_key = SecretStr("photos-key")
+    configured.media_ingest = MediaIngestConfig(
+        ssh_endpoint="backup",
+        studio_url="https://studio.example.com",
+        volumes=["CARD"],
+        transcode=MediaIngestTranscodeConfig(
+            template=str(tmp_path / "media_ingest" / "transcode.sh"),
+            output_suffix=".mp4",
+        ),
+    )
+    original = configured.model_copy(deep=True)
+    worker = launcher.worker_config(configured, tmp_path / "worker", os.getuid())
+    assert configured == original
+    assert "b2-secret" not in worker.model_dump_json()
+    assert "crypt-secret" not in worker.model_dump_json()
+    serialized = worker.model_dump_json(context=PRIVATE_WORKER_FILE)
+    assert "photos-key" not in serialized and "unused-password" not in serialized
+    restored = WorkerConfig.model_validate_json(serialized)
+    assert restored.endpoints.b2 == configured.endpoints.b2
+    assert restored.endpoints.nas[0] == configured.endpoints.nas[0]
+    assert restored.endpoints.nas[1].password.get_secret_value() == ""
+    assert restored.endpoints.sftp[0].key_file == "/run/private/sftp-0-key_file"
+    assert (
+        restored.endpoints.sftp[0].known_hosts_file
+        == "/run/private/sftp-0-known_hosts_file"
+    )
+    assert restored.media_ingest and restored.media_ingest.transcode
+    assert (
+        restored.media_ingest.transcode.template == "/state/media_ingest/transcode.sh"
+    )
 
 
 def test_ups_matches_only_one_device(tmp_path):

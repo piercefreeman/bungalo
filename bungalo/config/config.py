@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings
 
 from bungalo.config.endpoints import B2Endpoint, EndpointBase, NASEndpoint, SFTPEndpoint
 from bungalo.config.paths import B2Path, FileLocation, NASPath, SFTPPath
+from bungalo.constants import Role, Service
 
 SlackChannel = Annotated[str, Field(pattern=r"^(#[^#\s]+|[CGD][A-Za-z0-9]{8,})$")]
 
@@ -226,30 +227,20 @@ class SlackConfig(BaseSettings):
     channel: SlackChannel
 
 
-class BungaloConfig(BaseSettings):
-    # General ungrouped configuration
-    root: RootConfig = RootConfig()
+class PowerConfig(BaseModel):
+    managed_hardware: list[ManagedHardware]
 
-    # Notifications
+
+class UpsConfig(BaseSettings):
     slack: SlackConfig
-
-    # Power management
     nut: NutConfig = Field(default_factory=NutConfig)
 
-    # Backups
-    iphoto: iPhotoBackupConfig | None = None
+
+class WorkerConfig(BaseSettings):
+    slack: SlackConfig
     backups: RemoteBackupConfig
-
-    # Storage locations
+    iphoto: iPhotoBackupConfig | None = None
     endpoints: EndpointConfig = Field(default_factory=EndpointConfig)
-
-    # Media servers (e.g., Jellyfin)
-    media_server: MediaServerConfig | None = None
-
-    # Home automation
-    home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
-
-    # Footage on a remote Mac, offered for upload through Slack
     media_ingest: MediaIngestConfig | None = None
 
     @model_validator(mode="after")
@@ -294,3 +285,18 @@ class BungaloConfig(BaseSettings):
                 )
 
         return self
+
+
+class BungaloConfig(WorkerConfig, UpsConfig):
+    root: RootConfig = RootConfig()
+    media_server: MediaServerConfig | None = None
+    home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
+
+    @property
+    def roles(self) -> list[Role]:
+        roles: list[Role] = [Service.UPS, Service.WORKER]
+        if self.nut.managed_hardware:
+            roles.insert(0, Service.POWER)
+        if self.root.dashboard_clients:
+            roles.append(Service.WEB)
+        return roles

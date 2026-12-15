@@ -9,7 +9,7 @@ from typing import Awaitable, Callable, Generator, Sequence, assert_never
 from pydantic import BaseModel, Field, IPvAnyAddress, ValidationError, model_validator
 
 from bungalo.app_manager import AppManager
-from bungalo.config.config import BungaloConfig, SyncPair
+from bungalo.config.config import SyncPair, WorkerConfig
 from bungalo.config.endpoints import B2Endpoint, EndpointBase, NASEndpoint, SFTPEndpoint
 from bungalo.config.paths import B2Path, FileLocation, FilePath, NASPath, SFTPPath
 from bungalo.constants import DEFAULT_RCLONE_CONFIG_FILE
@@ -342,7 +342,7 @@ def validate_endpoints(endpoints: Sequence[EndpointBase]) -> dict[str, EndpointB
     return endpoints_by_nickname
 
 
-async def run_remote_backup(config: BungaloConfig) -> None:
+async def run_remote_backup(config: WorkerConfig) -> None:
     endpoints_by_nickname = validate_endpoints(config.endpoints.get_all())
     sync_pairs = [SyncPair.model_validate(raw_pair) for raw_pair in config.backups.sync]
 

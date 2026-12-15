@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from wakeonlan import BROADCAST_IP, DEFAULT_PORT, create_magic_packet
 
 from bungalo import ipc
+from bungalo.constants import Service
 from bungalo.logger import CONSOLE
 from bungalo.ssh import SSHManager
 
@@ -83,7 +84,7 @@ class ClientManager:
 
     async def _run(self, client: ClientMachine, command: str) -> bool:
         try:
-            if os.environ.get("BUNGALO_ROLE") == "ups":
+            if os.environ.get("BUNGALO_ROLE") == Service.UPS:
                 payload = bytes((ACTIONS.index(command), self.clients.index(client)))
                 return await ipc.request(ipc.RUN / "power/control", payload)
             async with SSHManager().connect(client.hostname, client.username) as conn:

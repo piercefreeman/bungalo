@@ -7,6 +7,7 @@ from pathlib import Path
 from bungalo.app_manager import AppManager
 from bungalo.config import BungaloConfig
 from bungalo.config.config import HomeAssistantConfig
+from bungalo.constants import Service
 from bungalo.logger import CONSOLE
 from bungalo.slack import SlackClient, notice
 
@@ -18,8 +19,8 @@ MATTER_SERVER_IMAGE = (
     "ghcr.io/matter-js/python-matter-server:8.1.2"
     "@sha256:6827e352011e2d8c2bde771e446fcf72acc49150ef66bad978816bac1762aad3"
 )
-CONTAINER_NAME = "bungalo-home-assistant"
-MATTER_CONTAINER_NAME = "bungalo-matter-server"
+CONTAINER_NAME = Service.HOME_ASSISTANT.container_name
+MATTER_CONTAINER_NAME = Service.MATTER_SERVER.container_name
 DOCKER_READY_TIMEOUT = 60  # seconds
 
 

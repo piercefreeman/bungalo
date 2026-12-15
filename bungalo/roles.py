@@ -10,9 +10,8 @@ from bungalo import ipc
 from bungalo.backups.iphoto import run_iphoto_backup
 from bungalo.backups.remote import run_remote_backup
 from bungalo.backups.validation import run_validation
-from bungalo.config import BungaloConfig
-from bungalo.config.config import RootConfig
-from bungalo.constants import Role
+from bungalo.config.config import PowerConfig, RootConfig, UpsConfig, WorkerConfig
+from bungalo.constants import Role, Service
 from bungalo.dashboard import serve_dashboard
 from bungalo.media_ingest.service import run_media_ingest
 from bungalo.nut.bootstrap import check_nut_status
@@ -48,22 +47,23 @@ async def run_driver():
 async def main():
     role = TypeAdapter(Role).validate_python(os.environ["BUNGALO_ROLE"])
     data = (PRIVATE / "config.json").read_bytes()
-    if role == "web":
+    if role == Service.WEB:
         await serve_dashboard(
             RootConfig.model_validate_json(data), int(os.environ["BUNGALO_NEXT_PORT"])
         )
         return
-    config = BungaloConfig.model_validate_json(data)
-    if role == "power":
+    if role == Service.POWER:
+        power = PowerConfig.model_validate_json(data)
         clients = [
-            ClientMachine(c.local_ip, c.username) for c in config.nut.managed_hardware
+            ClientMachine(c.local_ip, c.username) for c in power.managed_hardware
         ]
         await ipc.serve(
             ipc.RUN / "power/control", 2, ClientManager(clients).handle_request
         )
         return
     tasks = [ipc.publish(ipc.RUN / role)]
-    if role == "worker":
+    if role == Service.WORKER:
+        config = WorkerConfig.model_validate_json(data)
         tasks.extend(
             [
                 run_remote_backup(config),
@@ -75,7 +75,8 @@ async def main():
             tasks.append(run_iphoto_backup(config, output=Path("/photos")))
         if config.media_ingest:
             tasks.append(run_media_ingest(config))
-    elif role == "ups":
+    elif role == Service.UPS:
+        config = UpsConfig.model_validate_json(data)
         if not config.nut.external:
             tasks.append(run_driver())
             config.nut.external = True

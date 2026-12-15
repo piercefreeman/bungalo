@@ -9,11 +9,12 @@ from bungalo.backups.nas import mount_smb
 from bungalo.config import BungaloConfig
 from bungalo.config.config import MediaServerConfig
 from bungalo.config.endpoints import NASEndpoint
+from bungalo.constants import JELLYFIN_PORT, Service
 from bungalo.logger import CONSOLE
 from bungalo.slack import SlackClient, notice
 
 JELLYFIN_IMAGE = "jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
-CONTAINER_NAME = "bungalo-jellyfin"
+CONTAINER_NAME = Service.JELLYFIN.container_name
 ENV_PASSTHROUGH = ("JELLYFIN_UID", "JELLYFIN_GID")
 DOCKER_READY_TIMEOUT = 60  # seconds
 
@@ -167,7 +168,7 @@ async def run_jellyfin(config: BungaloConfig) -> None:
     NAS shares via volume mounts.
     """
     app_manager = AppManager.get()
-    AppManager.register_port_check("jellyfin", 8096)
+    AppManager.register_port_check("jellyfin", JELLYFIN_PORT)
     service_name = "jellyfin"
 
     media_config = config.media_server
@@ -232,9 +233,9 @@ async def run_jellyfin(config: BungaloConfig) -> None:
         )
         process = await asyncio.create_subprocess_exec(*docker_cmd)
         jellyfin_host = os.environ.get("JELLYFIN_EXTERNAL_HOST") or (
-            f"http://{config.root.self_ip}:8096"
+            f"http://{config.root.self_ip}:{JELLYFIN_PORT}"
             if config.root.self_ip
-            else "http://127.0.0.1:8096"
+            else f"http://127.0.0.1:{JELLYFIN_PORT}"
         )
         await slack_client.create_status(
             notice("Jellyfin", "Starting", url=jellyfin_host)
