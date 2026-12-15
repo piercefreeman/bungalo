@@ -10,7 +10,7 @@ from bungalo.config import BungaloConfig
 from bungalo.config.config import MediaServerConfig
 from bungalo.config.endpoints import NASEndpoint
 from bungalo.logger import CONSOLE
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 JELLYFIN_IMAGE = "jellyfin/jellyfin:latest"
 CONTAINER_NAME = "bungalo-jellyfin"
@@ -169,15 +169,11 @@ async def main(config: BungaloConfig) -> None:
     app_manager = AppManager.get()
     AppManager.register_port_check("jellyfin", 8096)
     service_name = "jellyfin"
-    slack_client = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
 
     media_config = config.media_server
     if not media_config:
         raise ValueError("Media server config not defined")
+    slack_client = SlackClient.from_config(config.slack, media_config.slack_channel)
     if media_config.plugin != "jellyfin":
         raise ValueError(
             f"Unsupported media server plugin '{media_config.plugin}', expected 'jellyfin'"
@@ -351,7 +347,9 @@ async def main(config: BungaloConfig) -> None:
             if config.root.self_ip
             else "http://127.0.0.1:8096"
         )
-        await slack_client.create_status(f"Jellyfin is now running → {jellyfin_host}")
+        await slack_client.create_status(
+            notice("Jellyfin", "Starting", url=jellyfin_host)
+        )
         returncode = await process.wait()
 
         if returncode:

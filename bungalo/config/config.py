@@ -1,7 +1,7 @@
 import re
 from datetime import timedelta
 from pathlib import PurePosixPath
-from typing import Literal, Sequence
+from typing import Annotated, Literal, Sequence
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -9,6 +9,8 @@ from pydantic_settings import BaseSettings
 
 from bungalo.config.endpoints import B2Endpoint, EndpointBase, NASEndpoint, SFTPEndpoint
 from bungalo.config.paths import B2Path, FileLocation, NASPath, SFTPPath
+
+SlackChannel = Annotated[str, Field(pattern=r"^(#[^#\s]+|[CGD][A-Za-z0-9]{8,})$")]
 
 
 class RootConfig(BaseSettings):
@@ -26,6 +28,7 @@ class ManagedHardware(BaseSettings):
 
 
 class NutConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     shutdown_threshold: int = 20  # Shutdown when battery below 20%
     startup_threshold: int = 50  # Start back up when battery above 50%
     managed_hardware: list[ManagedHardware] = []
@@ -35,6 +38,7 @@ class NutConfig(BaseSettings):
 
 
 class iPhotoBackupConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     username: str
     password: str
     client_id: str | None = None
@@ -88,6 +92,7 @@ class PostgresBackup(BaseModel):
 
 
 class RemoteBackupConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     sync: list[SyncPair]
     interval: timedelta = timedelta(hours=6)
     postgres: list[PostgresBackup] = Field(default_factory=list)
@@ -109,6 +114,7 @@ class MediaServerMount(BaseModel):
 
 
 class MediaServerConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     plugin: Literal["jellyfin"]
     transcode: NASPath
     mounts: list[MediaServerMount] = Field(default_factory=list)
@@ -131,8 +137,10 @@ class MediaServerConfig(BaseSettings):
 
 
 class HomeAssistantConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     enabled: bool = False
     port: int = 8123
+    python_automations: bool = False
 
 
 class MediaIngestTranscodeConfig(BaseModel):
@@ -144,6 +152,9 @@ class MediaIngestTranscodeConfig(BaseModel):
 
     work_dir: str = "/tmp/bungalo-media-ingest"
     """Folder on the box for output while it waits to upload."""
+
+    volumes: list[str] | None = Field(default=None, min_length=1)
+    """Names from media_ingest.volumes to convert; left out, every one of them is."""
 
     @field_validator("output_suffix")
     @classmethod
@@ -161,6 +172,7 @@ class MediaIngestTranscodeConfig(BaseModel):
 
 
 class MediaIngestConfig(BaseModel):
+    slack_channel: SlackChannel | None = None
     ssh_endpoint: str
     """Nickname of the [[endpoints.sftp]] entry for the Mac holding the footage."""
 
@@ -178,6 +190,17 @@ class MediaIngestConfig(BaseModel):
 
     transcode: MediaIngestTranscodeConfig | None = None
     """Convert each selected video on the box before uploading it."""
+
+    @model_validator(mode="after")
+    def validate_transcode_volumes(self):
+        listed = self.transcode.volumes if self.transcode else None
+        unknown = sorted(set(listed or []) - set(self.volumes))
+        if unknown:
+            raise ValueError(
+                f"media_ingest.transcode.volumes has {unknown}, "
+                "which media_ingest.volumes doesn't scan"
+            )
+        return self
 
     @field_validator("volumes")
     @classmethod
@@ -202,6 +225,15 @@ class MediaIngestConfig(BaseModel):
             )
         return value
 
+    def transcode_for(self, volume_name: str) -> MediaIngestTranscodeConfig | None:
+        """How to convert footage from this volume, if it should be converted."""
+        transcode = self.transcode
+        if transcode and (
+            transcode.volumes is None or volume_name in transcode.volumes
+        ):
+            return transcode
+        return None
+
 
 class EndpointConfig(BaseSettings):
     b2: list[B2Endpoint] = []
@@ -215,27 +247,7 @@ class EndpointConfig(BaseSettings):
 class SlackConfig(BaseSettings):
     app_token: str
     bot_token: str
-    channel: str
-
-    @field_validator("channel")
-    @classmethod
-    def validate_channel_format(cls, channel: str) -> str:
-        # Check for hashtag prefix
-        if channel.startswith("#"):
-            return channel
-
-        # Check for Slack conversation ID format
-        if (
-            len(channel) >= 9
-            and channel[0] in ["C", "G", "D"]
-            and channel[1:].isalnum()
-        ):
-            return channel
-
-        raise ValueError(
-            "Channel must either start with '#' or be a valid Slack conversation ID "
-            "(starting with C, G, or D followed by alphanumeric characters)"
-        )
+    channel: SlackChannel
 
 
 class BungaloConfig(BaseSettings):

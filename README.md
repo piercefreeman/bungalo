@@ -49,6 +49,8 @@ Backups made to remote locations are encrypted via rclone's crypt provider:
   encrypt_key = "custom_encryption_key"
 ```
 
+Every five hours Bungalo samples up to 25 non-empty source files per backup. It prefers files modified 24–48 hours ago and falls back to older files on quiet shares. Each sample must yield a decrypted byte from the destination. An empty sample, failed listing, or unreadable object still raises an alert. This spot check does not verify full file contents.
+
 #### Remote server → NAS
 
 Remote servers can be pulled into a NAS folder through [rclone's SFTP backend](https://rclone.org/sftp/), using SSH key authentication. This runs through the existing `bungalo remote-backup` service (also included in `run-all`), with the same interval, dashboard status, and Slack notifications.
@@ -129,7 +131,27 @@ self_ip = "100.68.0.12"
 
 ### Slack Integration
 
-We still ping Slack after successful syncs and outages, but interactive prompts (like iCloud 2FA) now flow through the Bungalo dashboard. When a task needs input we post a deep link back to the dashboard instead of collecting replies in-channel. The `slack_manifest.json` captures the current configuration of our private Slack app.
+Invite the Bungalo bot to each destination channel. In `~/.bungalo/config.toml`, keep the shared credentials and default `channel` in `[slack]`. Set `slack_channel` inside any service that needs its own destination. Use a quoted public channel name or a Slack conversation ID.
+
+```toml
+[slack]
+channel = "#home"
+# Keep your existing app_token and bot_token here.
+
+[backups]
+slack_channel = "#backups"  # Sync progress, results and validation failures
+
+[iphoto]
+slack_channel = "#backups"  # Photo sync and dashboard links for verification
+
+[home_assistant]
+enabled = true
+slack_channel = "#home"
+```
+
+`[nut]` and `[media_server]` support the same setting. In `[media_ingest]` it routes scan warnings and failures. Contact sheets, replies and commands stay in the default channel so changing where warnings go does not change who can control uploads or deletions.
+
+Omitting `slack_channel` uses the default channel. If delivery fails, Bungalo logs the error and keeps the message out of other channels. Enter verification codes on the Bungalo dashboard. The app permissions are in [slack_manifest.json](slack_manifest.json).
 
 ### Dashboard
 
@@ -169,9 +191,9 @@ To upload, reply in that thread with the numbers and a public upload link from t
 
 > 1 3 5-8 https://studio.example.com/public-upload/KEY
 
-Use `all` instead of numbers to send everything. The link's origin must match `studio_url`, and a comment that selects videos without a valid link gets a reply explaining what's needed. Anyone who can post in the channel can request an upload if they have a valid link. A thread takes comments for 14 days. It then closes with a note, and any videos not uploaded are offered again in a new post the next time their volume is scanned.
+Use `all` instead of numbers to send everything. The link's origin must match `studio_url`, and a comment that selects videos without a valid link gets a reply explaining what's needed. Anyone who can post in the channel can request an upload if they have a valid link. Bungalo adds :eyes: to every comment as soon as it reads it, and its status message shows each video's percentage, speed and time left. Comments in one thread run in order, while different threads run side by side, so footage that needs no transcode starts straight away. Each volume is read for one video at a time, and only one transcode runs at a time, though a finished transcode uploads while the next one runs. A thread takes comments for 14 days. It then closes with a note, and any videos not uploaded are offered again in a new post the next time their volume is scanned.
 
-After a video uploads, Bungalo asks in the same thread whether to remove it from the volume. Reply exactly `DELETE` after the latest list to permanently remove the videos on it. Each file is checked again on the Mac as it's removed, and left alone if it changed or its disk was swapped. Network shares have no disk ID to check, so Bungalo won't offer to delete from them. Only the video files are removed, so sidecar files stay. With a transcode template, Studio has the transcoded version, not the original. Anyone who can post in the channel can confirm a delete.
+After a video uploads, Bungalo asks in the same thread whether to remove it from the volume. Reply exactly `DELETE` after the latest list to permanently remove the videos on it. Each file is checked again on the Mac as it's removed, and left alone if it changed or its disk was swapped. Network shares have no disk ID to check, so Bungalo won't offer to delete from them. Only the video files are removed, so sidecar files stay. For a volume that's transcoded, Studio has the transcoded version, not the original. Anyone who can post in the channel can confirm a delete.
 
 Frames are extracted on the Mac, and `curl` uploads directly from the Mac to Studio in parts, so video never passes through the Bungalo server. A part that fails is retried, and if an upload stops, even across a Bungalo restart, commenting again with the same link sends only the parts Studio doesn't have. Before each upload Bungalo confirms the same disk is mounted and the file is unchanged. Upload links are never written to its state file or logs, but they do stay visible in the Slack thread until they expire or are revoked in Studio.
 
@@ -203,9 +225,12 @@ To convert selected videos on the Mac before they upload, add a template:
   template = "/root/.bungalo/media_ingest/transcode.sh"
   output_suffix = "_HQ.mp4"
   work_dir = "/Volumes/Scratch/bungalo"
+  volumes = ["NINJAV"]
 ```
 
-The template is a shell script stored on the Bungalo server, so use its container path. It runs on the Mac under `/bin/sh -e` once per selected video, and is re-read for each request, so edits apply without a restart. Quote its two variables so any filename is safe:
+`volumes` is optional and limits conversion to those names from `media_ingest.volumes`. Without it, every scanned volume is converted. Videos from any other volume upload as recorded, keeping their own filenames and resuming part by part.
+
+The template is a shell script stored on the Bungalo server, so use its container path. It runs on the Mac under `/bin/sh -e` once per selected video, and is re-read for each request, so edits apply without a restart. Quote its variables so any filename is safe. `-progress` is optional, and is what lets the thread show how far a transcode has got:
 
 ```sh
 ffmpeg -hide_banner -i "$INPUT" \
@@ -215,12 +240,13 @@ ffmpeg -hide_banner -i "$INPUT" \
   -b:v 25M -maxrate 40M -bufsize 60M \
   -c:a aac -b:a 192k \
   -movflags +faststart \
+  -progress "${PROGRESS:-/dev/null}" \
   "$OUTPUT"
 ```
 
 `output_suffix` replaces the source's extension to name the upload, so `C0001.MOV` becomes `C0001_HQ.mp4`; Studio must accept the extension it ends in. `work_dir` needs room for the largest output, and defaults to `/tmp/bungalo-media-ingest` on the Mac's boot disk. Each output is deleted once its upload finishes or fails, so a transcoded video that fails starts over when requested again. If a transcode fails, that video is reported in the thread and the rest continue. A bad or missing template is reported in the thread and nothing is uploaded.
 
-The Slack app needs the `files:write` scope, which is in `slack_manifest.json`; reinstall the app after adding it. Run this on its own with `bungalo media-ingest`, or add `[media_ingest]` to include it in `run-all`. What has been announced is recorded in `~/.bungalo/media_ingest/state.json`. Delete it to have everything announced again.
+The Slack app needs the `files:write` and `reactions:write` scopes, which are in `slack_manifest.json`; reinstall the app after adding them. Run this on its own with `bungalo media-ingest`, or add `[media_ingest]` to include it in `run-all`. What has been announced is recorded in `~/.bungalo/media_ingest/state.json`. Delete it to have everything announced again.
 
 ### Home Assistant
 
@@ -231,13 +257,37 @@ Enable Home Assistant by setting `enabled = true` in your config:
   enabled = true
 ```
 
-Bungalo launches two containers via Docker-in-Docker: the Home Assistant core container and a [Matter Server](https://github.com/matter-js/python-matter-server) sidecar for Matter device support. Both run on host network.
+Bungalo launches Home Assistant Core and [Matter Server](https://github.com/matter-js/python-matter-server) with host networking. Matter Server accepts connections only over IPv4 and IPv6 loopback. Set Home Assistant's Matter URL to `ws://localhost:5580/ws`.
+
+Bluetooth requires BlueZ on the host and a read-only bind mount of `/run/dbus` into both containers in the path from the host to Home Assistant. Recreate older Bungalo containers with the mount below when upgrading.
+
+Each Bungalo release pins both images so restarts keep the same versions. To upgrade either image, update its version tag and multi-platform digest in [home_assistant.py](bungalo/plugins/home_assistant.py), then release and deploy Bungalo. Back up both `~/.bungalo/home_assistant/config/` and `~/.bungalo/home_assistant/matter/` before deploying to preserve the configuration and Matter pairings.
 
 On first launch, Bungalo seeds a set of starter configuration files into `~/.bungalo/home_assistant/config/`, including a sunrise wake-up automation and a matching manual script. These are only written if the files don't already exist — your customizations are never overwritten.
 
 The bundled automations reference a placeholder `light.bedroom` entity. You'll need to update them to match your actual devices, either by editing the YAML files directly in `~/.bungalo/home_assistant/config/` or through the Home Assistant UI under **Settings → Automations & Scenes**. The same applies for any new integrations (Hue, Zigbee, etc.) — configure those through the HA UI at **Settings → Devices & Services**.
 
-A standalone command is also available:
+#### Python automations
+
+The front-door rule posts once when `lock.front_door_lock` has continuously reported `unlocked` for three minutes. A different state, including `unavailable`, cancels the timer. Battery updates leave it running. The rule never operates the lock. After a restart, timing starts from the state Home Assistant can observe.
+
+1. Set `python_automations = true` in `[home_assistant]` in Bungalo's TOML. This mounts the bundled component read-only at `/config/custom_components/bungalo_automations`.
+2. In Home Assistant's `secrets.yaml`, set `bungalo_slack_bot_token` to the existing bot token. Restrict access to this file and its backups.
+3. Add the following to Home Assistant's `configuration.yaml` and restart Bungalo.
+
+```yaml
+bungalo_automations:
+  bot_token: !secret bungalo_slack_bot_token
+  front_door:
+    slack_channel: "#home"
+    signal_light: light.reading_lamp
+```
+
+Use the lamp's entity ID for `signal_light`. After Slack accepts the reminder, the lamp switches on, off, on, off and on at one-second intervals. It stays on without an explicit brightness change. Omit `signal_light` for Slack only.
+
+Omit `slack_channel` to inherit the Home Assistant channel. Each Python rule gets its own optional block. See [Adding a Python automation](docs/home-automations.md) for an example.
+
+#### Running Home Assistant separately
 
 ```bash
 bungalo home-assistant
@@ -283,6 +333,7 @@ make test -- -k test_fully_parameterized_config
      -v ~/.bungalo:/root/.bungalo \
      -v ~/.bungalo/docker:/var/lib/docker \
      -v /dev/bus/usb:/dev/bus/usb \
+     -v /run/dbus:/run/dbus:ro \
      --cap-add=SYS_ADMIN \
      --device /dev/fuse \
      bungalo
@@ -295,6 +346,7 @@ make test -- -k test_fully_parameterized_config
    - `-v ~/.bungalo:/root/.bungalo`: Mounts your config directory
    - `-v ~/.bungalo/docker:/var/lib/docker`: Persists the inner Docker daemon's layer cache so container images (Jellyfin, Home Assistant) survive restarts
    - `-v /dev/bus/usb:/dev/bus/usb`: Mounts USB devices
+   - `-v /run/dbus:/run/dbus:ro` lets Home Assistant communicate with BlueZ via the host system bus.
    - `--cap-add=SYS_ADMIN` and `--device /dev/fuse`: Required for FUSE mounts (NAS shares)
 
 4. Sometimes you'll need to diagnose USB permissions from within Docker. Run with an interactive session:
@@ -307,6 +359,7 @@ make test -- -k test_fully_parameterized_config
         -v ~/.bungalo:/root/.bungalo \
         -v ~/.bungalo/docker:/var/lib/docker \
         -v /dev/bus/usb:/dev/bus/usb \
+        -v /run/dbus:/run/dbus:ro \
         --cap-add=SYS_ADMIN \
         --device /dev/fuse \
         -it bungalo /bin/bash

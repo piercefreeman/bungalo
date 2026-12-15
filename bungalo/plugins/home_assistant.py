@@ -6,11 +6,18 @@ from pathlib import Path
 
 from bungalo.app_manager import AppManager
 from bungalo.config import BungaloConfig
+from bungalo.config.config import HomeAssistantConfig
 from bungalo.logger import CONSOLE
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
-HOME_ASSISTANT_IMAGE = "ghcr.io/home-assistant/home-assistant:stable"
-MATTER_SERVER_IMAGE = "ghcr.io/matter-js/python-matter-server:stable"
+HOME_ASSISTANT_IMAGE = (
+    "ghcr.io/home-assistant/home-assistant:2026.12.2"
+    "@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d"
+)
+MATTER_SERVER_IMAGE = (
+    "ghcr.io/matter-js/python-matter-server:8.1.2"
+    "@sha256:6827e352011e2d8c2bde771e446fcf72acc49150ef66bad978816bac1762aad3"
+)
 CONTAINER_NAME = "bungalo-home-assistant"
 MATTER_CONTAINER_NAME = "bungalo-matter-server"
 DOCKER_READY_TIMEOUT = 60  # seconds
@@ -150,6 +157,15 @@ async def _start_matter_server(matter_data_dir: Path) -> asyncio.subprocess.Proc
         "-v",
         f"{matter_data_dir}:/data",
         MATTER_SERVER_IMAGE,
+        # Explicit arguments replace the image's storage defaults.
+        "--storage-path",
+        "/data",
+        "--paa-root-cert-dir",
+        "/data/credentials",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-address",
+        "::1",
     ]
 
     CONSOLE.print(f"Starting Matter Server container '{MATTER_CONTAINER_NAME}'")
@@ -157,41 +173,9 @@ async def _start_matter_server(matter_data_dir: Path) -> asyncio.subprocess.Proc
     return await asyncio.create_subprocess_exec(*matter_cmd)
 
 
-async def main(config: BungaloConfig) -> None:
-    """
-    Launch the Home Assistant and Matter Server containers via Docker-in-Docker.
-
-    Both containers run on host network. The Matter Server listens on port 5580
-    and Home Assistant connects to it for Matter device support.
-    """
-    app_manager = AppManager.get()
-    service_name = "home_assistant"
-
-    ha_config = config.home_assistant
-    AppManager.register_port_check("home_assistant", ha_config.port)
-
-    slack_client = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
-    if not ha_config.enabled:
-        raise ValueError("Home Assistant is not enabled in config")
-
-    await _ensure_docker_ready()
-
-    config_dir, matter_data_dir = _ensure_directories()
-    _seed_default_config(config_dir)
-
-    timezone = os.environ.get("TZ", "UTC")
-
-    # Pull both images
-    await _pull_image(MATTER_SERVER_IMAGE, service_name, app_manager)
-    await _pull_image(HOME_ASSISTANT_IMAGE, service_name, app_manager)
-
-    # Start Matter Server first so it's ready when HA boots
-    matter_process = await _start_matter_server(matter_data_dir)
-
+def _home_assistant_command(
+    config_dir: Path, ha_config: HomeAssistantConfig, channel: str
+) -> list[str]:
     docker_cmd = [
         "docker",
         "run",
@@ -202,11 +186,56 @@ async def main(config: BungaloConfig) -> None:
         "host",
         "--privileged",
         "-e",
-        f"TZ={timezone}",
+        f"TZ={os.environ.get('TZ', 'UTC')}",
         "-v",
         f"{config_dir}:/config",
-        HOME_ASSISTANT_IMAGE,
+        "-v",
+        "/run/dbus:/run/dbus:ro",
     ]
+    if ha_config.python_automations:
+        component = Path(__file__).with_name("bungalo_automations")
+        docker_cmd.extend(
+            [
+                "-v",
+                f"{component}:/config/custom_components/bungalo_automations:ro",
+                "-e",
+                f"BUNGALO_SLACK_CHANNEL={channel}",
+            ]
+        )
+    docker_cmd.append(HOME_ASSISTANT_IMAGE)
+    return docker_cmd
+
+
+async def main(config: BungaloConfig) -> None:
+    """
+    Launch the Home Assistant and Matter Server containers via Docker-in-Docker.
+
+    Both containers share the host network. Only local clients can reach
+    the Matter Server WebSocket on port 5580.
+    """
+    app_manager = AppManager.get()
+    service_name = "home_assistant"
+
+    ha_config = config.home_assistant
+    AppManager.register_port_check("home_assistant", ha_config.port)
+
+    slack_client = SlackClient.from_config(config.slack, ha_config.slack_channel)
+    if not ha_config.enabled:
+        raise ValueError("Home Assistant is not enabled in config")
+
+    await _ensure_docker_ready()
+
+    config_dir, matter_data_dir = _ensure_directories()
+    _seed_default_config(config_dir)
+
+    # Pull both images
+    await _pull_image(MATTER_SERVER_IMAGE, service_name, app_manager)
+    await _pull_image(HOME_ASSISTANT_IMAGE, service_name, app_manager)
+
+    # Start Matter Server first so it's ready when HA boots
+    matter_process = await _start_matter_server(matter_data_dir)
+
+    docker_cmd = _home_assistant_command(config_dir, ha_config, slack_client.channel_id)
 
     CONSOLE.print(f"Starting Home Assistant container '{CONTAINER_NAME}'")
     await _remove_existing_container(CONTAINER_NAME)
@@ -223,7 +252,7 @@ async def main(config: BungaloConfig) -> None:
         if config.root.self_ip
         else f"http://127.0.0.1:{ha_port}"
     )
-    await slack_client.create_status(f"Home Assistant is now running → {ha_host}")
+    await slack_client.create_status(notice("Home Assistant", "Starting", url=ha_host))
 
     # Wait for either container to exit
     done, _ = await asyncio.wait(

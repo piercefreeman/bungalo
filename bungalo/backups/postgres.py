@@ -18,7 +18,7 @@ from bungalo.backups.remote import RCloneSync, validate_endpoints
 from bungalo.config.config import BungaloConfig, PostgresBackup
 from bungalo.config.endpoints import SFTPEndpoint
 from bungalo.logger import LOGGER
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 from bungalo.ssh import connect_endpoint
 
 POLL = timedelta(minutes=15)
@@ -224,7 +224,8 @@ async def _backup_loop(
             last_run_at=utcnow(),
             next_run_at=next_run,
         )
-        await _notify(slack, f"PostgreSQL {job.name} — {detail}")
+        status = "Failed" if state == "error" else "Saved to NAS"
+        await _notify(slack, notice(f"PostgreSQL {job.name}", status, detail))
         await asyncio.sleep((next_run - utcnow()).total_seconds())
 
 
@@ -282,7 +283,11 @@ async def _monitor(
             interval_seconds=interval.total_seconds(),
         )
         if restored or last_problem != problem:
-            await _notify(slack, f"{service} — {restored or detail}")
+            status = "Check failed" if problem else "Check passed"
+            await _notify(
+                slack,
+                notice(f"PostgreSQL {job.name} · {folder}", status, restored or detail),
+            )
         last_problem = problem
         await asyncio.sleep(interval.total_seconds())
 
@@ -293,11 +298,7 @@ async def run_postgres_backups(config: BungaloConfig) -> None:
         raise ValueError(
             "Add a [[backups.postgres]] job to configure PostgreSQL backups"
         )
-    slack = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
+    slack = SlackClient.from_config(config.slack, config.backups.slack_channel)
     endpoints = validate_endpoints(config.endpoints.get_all())
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "rclone.conf"

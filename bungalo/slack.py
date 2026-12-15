@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, AsyncGenerator, cast
 
+from aiohttp import ClientError
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.aiohttp import SocketModeClient
 from slack_sdk.socket_mode.async_listeners import AsyncSocketModeRequestListener
@@ -11,7 +12,9 @@ from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.web.async_client import AsyncWebClient
 
+from bungalo.config.config import SlackConfig
 from bungalo.logger import LOGGER
+from bungalo.plugins.bungalo_automations.messages import notice as notice
 
 
 @dataclass
@@ -89,7 +92,18 @@ class SlackClient:
         self.channel_id = channel_id
 
         self._web = AsyncWebClient(token=self.bot_token)
-        self._channel_cache: dict[str, str | None] = {}
+        self._channel_cache: dict[str, str] = {}
+
+    @classmethod
+    def from_config(
+        cls, config: SlackConfig, channel: str | None = None
+    ) -> "SlackClient":
+        """Use the sender's channel when set, otherwise inherit the app default."""
+        return cls(
+            app_token=config.app_token,
+            bot_token=config.bot_token,
+            channel_id=channel if channel is not None else config.channel,
+        )
 
     async def create_status(
         self, text: str, parent_ts: SlackMessage | None = None
@@ -102,6 +116,8 @@ class SlackClient:
             resp = await self._web.chat_postMessage(
                 channel=await self._get_channel_id(),
                 text=text,
+                unfurl_links=False,
+                unfurl_media=False,
                 thread_ts=(
                     parent_ts.tid
                     if parent_ts and not parent_ts.command_errored
@@ -112,8 +128,14 @@ class SlackClient:
             if not isinstance(thread_id, str):
                 raise ValueError("Slack returned a non-string thread ID")
             return SlackMessage(tid=thread_id, command_errored=False)
-        except SlackApiError as e:
-            LOGGER.error(f"Failed to create Slack status message: {e}")
+        except (SlackApiError, ValueError, ClientError, TimeoutError) as e:
+            LOGGER.error(
+                "Failed to post status to %s (%s)",
+                self.channel_id,
+                e.response.get("error")
+                if isinstance(e, SlackApiError)
+                else type(e).__name__,
+            )
             return SlackMessage(tid="error", command_errored=True)
 
     async def update_status(self, status_ts: SlackMessage, new_text: str) -> None:
@@ -143,6 +165,18 @@ class SlackClient:
             )
         except SlackApiError as e:
             LOGGER.error(f"Failed to delete Slack message: {e}")
+
+    async def add_reaction(self, message: SlackMessage, emoji: str) -> None:
+        """React to a message. Requires `reactions:write`; a failure is only logged."""
+        try:
+            await self._web.reactions_add(
+                channel=await self._get_channel_id(),
+                timestamp=message.tid,
+                name=emoji,
+            )
+        except SlackApiError as e:
+            if e.response["error"] != "already_reacted":
+                LOGGER.error(f"Failed to react to Slack message: {e}")
 
     async def upload_file(
         self,
@@ -286,17 +320,14 @@ class SlackClient:
     async def _get_channel_id(self):
         return (
             self.channel_id
-            if self.channel_id.startswith("C")
+            if self.channel_id.startswith(("C", "G", "D"))
             else await self._channel_id_from_name(self.channel_id.lstrip("#"))
         )
 
     async def _channel_id_from_name(self, name: str) -> str:
         # requires channels:read
         if name in self._channel_cache:
-            cached_channel = self._channel_cache[name]
-            if cached_channel is None:
-                raise ValueError(f"Channel #{name} not found or bot not invited")
-            return cached_channel
+            return self._channel_cache[name]
 
         responses = await self._web.conversations_list(limit=1000)
         channels = responses["channels"]
@@ -306,5 +337,4 @@ class SlackClient:
             if ch["name"] == name:
                 self._channel_cache[name] = ch["id"]
                 return ch["id"]
-        self._channel_cache[name] = None
         raise ValueError(f"Channel #{name} not found or bot not invited")

@@ -1,21 +1,19 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import batched
 from pathlib import Path
-from queue import Queue
 from shutil import copyfile
 from tempfile import TemporaryDirectory
+from time import monotonic
 from traceback import format_exc
 from typing import Iterator
 
-from foundation.core import identity
 from icloudpd import download, exif_datetime
 from icloudpd.paths import clean_filename
 from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.exceptions import PyiCloudFailedLoginException
-from pyicloud_ipd.file_match import FileMatchPolicy
 from pyicloud_ipd.item_type import AssetItemType
-from pyicloud_ipd.raw_policy import RawTreatmentPolicy
 from pyicloud_ipd.services.photos import PhotoAlbum, PhotoAsset
 from pyicloud_ipd.version_size import AssetVersionSize
 from tzlocal import get_localzone
@@ -26,7 +24,7 @@ from bungalo.config import BungaloConfig
 from bungalo.config.endpoints import NASEndpoint
 from bungalo.constants import DEFAULT_PYICLOUD_COOKIE_PATH
 from bungalo.logger import CONSOLE, LOGGER
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 FOLDER_STRUCTURE = "{:%Y/%m/%d}"
 
@@ -79,127 +77,45 @@ class iPhotoSync:
         self.slack_client = slack_client
         self.cookie_path = cookie_path
 
-        self._completed_photos = 0
-
     async def sync(self) -> None:
-        """
-        Synchronize photos from iCloud to the local filesystem.
-
-        Connects to iCloud, fetches photos from the specified album,
-        and downloads them with proper organization and metadata.
-        Uses asyncio for non-blocking concurrent downloads with a queue system
-        to control resource usage.
-        """
-        CONSOLE.print("Logging in to iCloud...")
+        """Process bounded batches so skipped items cannot stall completion."""
         icloud = await self.icloud_login()
-        CONSOLE.print("Getting photo metadata from album...")
-        photos = icloud.photos.all
-        CONSOLE.print(f"Found {len(photos)} photos, starting to process metadata...")
-
-        # Create a task to populate the queue in background
-        queue: Queue[PhotoContext] = Queue()
-        producer_task = asyncio.create_task(self._populate_queue(photos, queue))
-
-        # Create worker tasks to process photos
-        workers = [
-            asyncio.create_task(self._worker(icloud, i, queue))
-            for i in range(self.concurrency)
-        ]
-
-        # Setup progress tracking
-        progress_task = asyncio.create_task(self._track_progress(len(photos)))
-
-        # Wait for all tasks to complete
-        await asyncio.gather(producer_task, *workers, progress_task)
-
-        CONSOLE.print("Photo sync completed successfully")
-
-    async def _populate_queue(
-        self, photos: PhotoAlbum, queue: Queue[PhotoContext]
-    ) -> None:
-        """
-        Populate the work queue with photo contexts.
-
-        :param photos: Collection of photo objects from iCloud
-        """
-
-        def _inner():
-            count = 0
-            for photo in self.iter_photos(photos):
-                queue.put(photo)
-                count += 1
-            CONSOLE.print(f"Added {count} photos to processing queue")
-
-        # Run iter_photos in a separate thread to avoid blocking
-        await asyncio.to_thread(_inner)
-
-    async def _worker(
-        self, icloud: PyiCloudService, worker_id: int, queue: Queue[PhotoContext]
-    ) -> None:
-        """
-        Worker task that processes photos from the queue.
-
-        :param icloud: Authenticated iCloud service instance
-        :param worker_id: Unique ID for this worker
-        """
-
-        def _inner():
-            while True:
-                # Get a photo to process from the queue
-                photo_context = queue.get()
-                if photo_context is None:
-                    break
-
-                try:
-                    # Process the photo
-                    self.sync_photo(icloud, photo_context)
-                except Exception as e:
-                    LOGGER.error(
-                        f"Worker {worker_id} error processing {photo_context.output_path.name}: {str(e)}"
-                    )
-                finally:
-                    # Mark the task as done
-                    queue.task_done()
-                    self._completed_photos += 1
-
-        # Run iter_photos in a separate thread to avoid blocking
-        await asyncio.to_thread(_inner)
-
-    async def _track_progress(self, total_photos: int) -> None:
-        """
-        Track and display progress of the photo sync operation.
-
-        :param total_photos: Total number of photos to be processed
-        """
+        photos = await asyncio.to_thread(lambda: icloud.photos.all)
+        batches = batched(self.iter_photos(photos), self.concurrency)
         core_status = await self.slack_client.create_status(
-            f"Starting iPhoto sync of {total_photos} photos..."
+            notice("iCloud Photos", "Sync started")
         )
-        update_status = await self.slack_client.create_status(
-            f"Progress: 0 / {total_photos} photos processed",
-            parent_ts=core_status,
+        progress = await self.slack_client.create_status(
+            notice("iCloud Photos", "Reading metadata"), parent_ts=core_status
         )
-
-        processed = 0
-        while processed < total_photos:
-            # Update progress bar with the new number of completed items
-            diff = self._completed_photos - processed
-            if diff:
-                processed = self._completed_photos
-                LOGGER.info(
-                    f"Progress: {processed} / {total_photos} photos processed ({(processed / total_photos) * 100:.1f}%)"
-                )
-                current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        processed = failed = 0
+        last_report = monotonic()
+        while batch := await asyncio.to_thread(next, batches, None):
+            results = await asyncio.gather(
+                *(asyncio.to_thread(self.sync_photo, icloud, item) for item in batch),
+                return_exceptions=True,
+            )
+            for item, result in zip(batch, results, strict=True):
+                if isinstance(result, BaseException):
+                    failed += 1
+                    LOGGER.error(
+                        "Error processing %s: %s", item.output_path.name, result
+                    )
+            processed += len(batch)
+            if monotonic() - last_report >= 30:
                 await self.slack_client.update_status(
-                    update_status,
-                    f"[{current_time}] Progress: {processed} / {total_photos} photos processed ({(processed / total_photos) * 100:.1f}%)",
+                    progress,
+                    notice(
+                        "iCloud Photos",
+                        f"{processed:,} photos checked · {failed:,} failed",
+                    ),
                 )
-
-            # Wait a bit before checking again so we don't get rate limited
-            await asyncio.sleep(30)
-
+                last_report = monotonic()
+        if failed:
+            raise RuntimeError(f"{failed} of {processed} photos failed to sync")
         await self.slack_client.update_status(
-            update_status,
-            f"✅ Completed processing all {total_photos} photos!",
+            progress,
+            notice("iCloud Photos", f"Sync complete · {processed:,} photos checked"),
         )
 
     def iter_photos(self, photos: PhotoAlbum) -> Iterator[PhotoContext]:
@@ -267,25 +183,29 @@ class iPhotoSync:
                 photo=photo_payload.photo,
                 download_path=str(download_path),
                 version=version,
-                size=AssetVersionSize.ORIGINAL,
+                size=self.photo_size,
+                filename_builder=lambda photo: clean_filename(photo.filename),
             )
-            LOGGER.debug("Download Duration (ms)", datetime.now() - start_time)
+            LOGGER.debug("Download duration: %s", datetime.now() - start_time)
+            if not download_result:
+                raise RuntimeError("iCloud download failed")
 
             # Process EXIF data directly
             self.inject_exif(
                 photo_payload.photo,
-                download_result,
                 download_path,
                 photo_payload.created_date,
             )
 
-            # Copy the file directly
-            copyfile(download_path, photo_payload.output_path)
+            # A partial NAS copy must not look like a completed photo on retry.
+            with TemporaryDirectory(dir=photo_payload.output_path.parent) as staging:
+                staged = Path(staging) / "content"
+                copyfile(download_path, staged)
+                staged.replace(photo_payload.output_path)
 
     def inject_exif(
         self,
         photo: PhotoAsset,
-        download_result: bool,
         download_path: Path,
         created_date: datetime,
         set_exif_datetime: bool = True,
@@ -294,7 +214,6 @@ class iPhotoSync:
         Add EXIF metadata to downloaded photos.
 
         :param photo: Photo object from iCloud
-        :param download_result: Whether download was successful
         :param download_path: Path to the downloaded file
         :param created_date: Original creation date to set
         :param set_exif_datetime: Whether to set the EXIF datetime
@@ -302,8 +221,6 @@ class iPhotoSync:
         Sets creation date in EXIF metadata for JPEGs and
         updates file modification time to match original.
         """
-        if not download_result:
-            return
 
         if (
             set_exif_datetime
@@ -321,25 +238,20 @@ class iPhotoSync:
         """
         Authenticate with iCloud services.
 
-        :param cookie_directory: Directory to store authentication cookies
         :return: Authenticated iCloud service instance
         :raises Exception: If authentication fails
         """
         LOGGER.debug("Authenticating...")
 
-        icloud = PyiCloudService(
-            filename_cleaner=clean_filename,
-            lp_filename_generator=identity,
-            domain="com",
-            raw_policy=RawTreatmentPolicy.AS_IS,
-            file_match_policy=FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX,
-            apple_id=self.username,
-            password=self.password,
-            cookie_directory=str(self.cookie_path),
-            client_id=self.client_id,
-        )
-
         try:
+            icloud = await asyncio.to_thread(
+                PyiCloudService,
+                domain="com",
+                apple_id=self.username,
+                password_provider=lambda: self.password,
+                cookie_directory=str(self.cookie_path),
+                client_id=self.client_id,
+            )
             if icloud.requires_2fa:
                 LOGGER.info("Two-factor authentication is required")
                 await self.request_2fa(icloud)
@@ -352,27 +264,18 @@ class iPhotoSync:
 
         except PyiCloudFailedLoginException as e:
             if "503" in str(e):
-                CONSOLE.print(
-                    "503 detected, this might be a transient error because of rate limiting."
-                )
-                CONSOLE.print(
-                    "https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/970"
-                )
-                CONSOLE.print(
-                    "https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/1078"
-                )
-                raise Exception("503 detected") from e
-            raise e
+                raise RuntimeError("Apple sign-in service unavailable (503)") from e
+            raise
 
     async def request_2fa(self, icloud: PyiCloudService) -> None:
         """
-        Request and validate two-factor authentication through Slack interaction.
-        With the modern 2FA approach, a code is automatically sent to trusted devices.
-        We just need to get the code from the user and validate it.
+        Ask Apple to prompt trusted devices and validate the dashboard response.
 
         :param icloud: Authenticated iCloud service instance
         :raises Exception: If 2FA validation fails
         """
+        if not await asyncio.to_thread(icloud.trigger_push_notification):
+            LOGGER.warning("Apple did not confirm delivery of a verification prompt")
         app_manager = AppManager.get()
         task = await app_manager.create_task(
             title="iCloud Two-Factor Authentication",
@@ -381,8 +284,12 @@ class iPhotoSync:
         )
 
         await self.slack_client.create_status(
-            "🔐 Two-factor authentication required\n\n"
-            f"Visit {task.url} to submit the verification code.",
+            notice(
+                "iCloud",
+                "Verification required",
+                "Enter the six-digit code on the dashboard.",
+                url=task.url,
+            ),
         )
 
         while True:
@@ -392,17 +299,20 @@ class iPhotoSync:
                 await task.request_retry("Please enter a 6-digit numeric code.")
                 continue
 
-            if not icloud.validate_2fa_code(verification_code):
+            if not await asyncio.to_thread(icloud.validate_2fa_code, verification_code):
                 await self.slack_client.create_status(
-                    "❌ Invalid verification code submitted via dashboard. Please try again."
+                    notice(
+                        "iCloud",
+                        "Code rejected",
+                        "Enter a new code on the dashboard.",
+                        url=task.url,
+                    )
                 )
                 await task.request_retry("Invalid verification code. Please try again.")
                 continue
 
             await task.mark_completed()
-            await self.slack_client.create_status(
-                "✅ Two-factor authentication completed successfully!"
-            )
+            await self.slack_client.create_status(notice("iCloud", "Verified"))
             return
 
 
@@ -418,11 +328,7 @@ async def main(config: BungaloConfig) -> None:
         CONSOLE.print("iPhoto backup not configured, skipping")
         return
 
-    slack_client = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
+    slack_client = SlackClient.from_config(config.slack, config.iphoto.slack_channel)
 
     endpoint = next(
         (
@@ -479,7 +385,9 @@ async def main(config: BungaloConfig) -> None:
                 await iphoto_sync.sync()
         except Exception as e:
             CONSOLE.print(f"Error syncing iPhoto library: {e} {format_exc()}")
-            await slack_client.create_status(f"Error syncing iPhoto: {e}")
+            await slack_client.create_status(
+                notice("iCloud Photos", "Sync failed", str(e))
+            )
             completed_at = datetime.now(timezone.utc)
             await app_manager.update_service(
                 service_name,

@@ -10,7 +10,7 @@ from bungalo.logger import CONSOLE, LOGGER
 from bungalo.nut.battery import UPSMonitor
 from bungalo.nut.bootstrap import bootstrap_nut, check_nut_status
 from bungalo.nut.client_manager import ClientMachine, ClientManager
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 
 async def main(config: BungaloConfig):
@@ -23,11 +23,7 @@ async def main(config: BungaloConfig):
             for client in config.nut.managed_hardware
         ]
     )
-    slack_client = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
+    slack_client = SlackClient.from_config(config.slack, config.nut.slack_channel)
     app_manager = AppManager.get()
     service_name = "nut_monitor"
 
@@ -99,9 +95,7 @@ async def bootstrap_task(
             try:
                 LOGGER.info("Attempting to bootstrap NUT...")
                 await bootstrap_nut()
-                await slack_client.create_status(
-                    "✅ NUT bootstrap completed successfully"
-                )
+                await slack_client.create_status(notice("UPS monitor", "Online"))
                 if app_manager:
                     await app_manager.update_service(
                         service_name,
@@ -114,7 +108,9 @@ async def bootstrap_task(
                 error_msg = f"Failed to bootstrap NUT: {e}"
                 CONSOLE.print(f"[red]{error_msg}[/red]")
                 LOGGER.error(f"{error_msg}\n{format_exc()}")
-                await slack_client.create_status(f"❌ {error_msg}")
+                await slack_client.create_status(
+                    notice("UPS monitor", "Startup failed", str(e))
+                )
                 if app_manager:
                     await app_manager.update_service(
                         service_name,
@@ -133,9 +129,7 @@ async def bootstrap_task(
                 LOGGER.warning(
                     "NUT is no longer responding, will attempt to re-bootstrap"
                 )
-                await slack_client.create_status(
-                    "⚠️ NUT stopped responding, attempting to re-bootstrap..."
-                )
+                await slack_client.create_status(notice("UPS monitor", "Reconnecting"))
                 bootstrap_successful = False
                 continue
         except Exception as e:
@@ -202,7 +196,9 @@ async def poll_task(
 
             # Send a slack message
             if not clients_shutdown and status.statuses.is_on_battery():
-                await slack_client.create_status(f"Battery at {status.battery_charge}%")
+                await slack_client.create_status(
+                    notice("UPS", f"On battery · {status.battery_charge}% remaining")
+                )
 
             if (
                 status.battery_charge <= config.nut.shutdown_threshold
@@ -215,7 +211,10 @@ async def poll_task(
                 )
                 await client_manager.shutdown_clients()
                 await slack_client.create_status(
-                    f"Battery at {status.battery_charge}% - below shutdown threshold. Shutting down client machines..."
+                    notice(
+                        "UPS",
+                        f"Shutting down clients · {status.battery_charge}% remaining",
+                    )
                 )
                 clients_shutdown = True
             elif (
@@ -232,7 +231,9 @@ async def poll_task(
     except Exception as e:
         error_msg = f"UPS polling encountered an error: {e}"
         LOGGER.error(f"{error_msg}\n{format_exc()}")
-        await slack_client.create_status(f"❌ {error_msg}")
+        await slack_client.create_status(
+            notice("UPS monitor", "Polling failed", str(e))
+        )
         if app_manager:
             await app_manager.update_service(
                 service_name,
@@ -256,7 +257,7 @@ async def healthcheck_task(
         failed_clients = [client for client, status in results.items() if not status]
         if failed_clients:
             await slack_client.create_status(
-                f"Failed to connect to {', '.join(failed_clients)}"
+                notice("UPS monitor", "Clients unreachable", ", ".join(failed_clients))
             )
             if app_manager:
                 await app_manager.update_service(

@@ -1,5 +1,7 @@
+import asyncio
 import os
 import random
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -132,6 +134,7 @@ async def test_write_config_creates_expected_format(
 async def test_sftp_sync_uses_only_configured_pairs_in_order(
     rclone: RCloneSync, patched_run: tuple[MagicMock, MagicMock], include_b2: bool
 ) -> None:
+    """Regression guard for pair order and rclone's mutually exclusive log formats."""
     nas_to_b2 = rclone.pairs[0]
     rclone.pairs = [
         SyncPair.model_validate(
@@ -155,6 +158,9 @@ async def test_sftp_sync_uses_only_configured_pairs_in_order(
         expected_paths.append(("mynas1:drive/folder", "myb2:bucket/folder"))
     assert [command[4:6] for command in commands] == expected_paths
     assert all(command[:2] == ("rclone", "sync") for command in commands)
+    assert all(
+        "--use-json-log" in cmd and "--log-format" not in cmd for cmd in commands
+    )
 
 
 def _get_section_config(lines: list[str], section_name: str) -> dict[str, str]:
@@ -305,6 +311,32 @@ async def test_local_file_sync(tmp_path: Path) -> None:
 
     # Verify slack was updated with some log output
     mock_slack.create_status.assert_called()
-    assert any(
-        "5.000 MiB" in message[1] for message in mock_slack.update_status.call_args
+    progress = mock_slack.update_status.call_args.args[1]
+    assert progress.startswith("*Backup* · ")
+    assert "5.000 MiB transferred" in progress
+
+
+@pytest.mark.asyncio
+async def test_slack_failure_does_not_block_rclone(rclone: RCloneSync) -> None:
+    """Regression guard against a notification error leaving an undrained pipe."""
+    script = """
+import json,sys
+line = json.dumps(dict(time="2025-01-01T00:00:00Z", level="notice", msg="x"*8192))
+for i in range(128):
+    print(line, file=sys.stderr)
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
+    notify = AsyncMock(side_effect=[OSError("offline")] + [None] * 127)
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=process),
+        patch.object(rclone.slack_client, "update_status", notify),
+    ):
+        await asyncio.wait_for(rclone._run_sync("src", "dst", MagicMock()), timeout=10)
+    assert notify.await_count == 128
+    assert process.returncode == 0

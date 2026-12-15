@@ -1,4 +1,6 @@
 from datetime import timedelta
+from pathlib import Path
+from tomllib import loads
 from typing import Any
 
 import pytest
@@ -370,3 +372,48 @@ def test_config_requires_valid_volume_names(volumes: list[str]) -> None:
 def test_transcode_config_is_validated(fields: dict[str, str]) -> None:
     with pytest.raises(ValidationError):
         MediaIngestTranscodeConfig.model_validate({"template": "/t.sh", **fields})
+
+
+def _media_ingest(transcode_volumes: list[str] | None) -> MediaIngestConfig:
+    return MediaIngestConfig(
+        ssh_endpoint="m",
+        studio_url=STUDIO,
+        volumes=["NINJAV", "Untitled"],
+        transcode=MediaIngestTranscodeConfig(
+            template="/t.sh", output_suffix=".mp4", volumes=transcode_volumes
+        ),
+    )
+
+
+def test_transcode_applies_only_to_its_listed_volumes() -> None:
+    config = _media_ingest(["NINJAV"])
+    assert config.transcode_for("NINJAV") is config.transcode
+    assert config.transcode_for("Untitled") is None
+
+
+def test_transcode_without_a_list_applies_to_every_volume() -> None:
+    config = _media_ingest(None)
+    assert config.transcode_for("NINJAV") is config.transcode
+    assert config.transcode_for("Untitled") is config.transcode
+
+
+@pytest.mark.parametrize("volumes", [[], ["CARD"], ["NINJAV", "CARD"]])
+def test_transcode_volumes_must_be_scanned(volumes: list[str]) -> None:
+    with pytest.raises(ValidationError):
+        _media_ingest(volumes)
+
+
+def test_example_keeps_service_notification_channels_independent():
+    path = Path(__file__).parents[3] / "config.example.toml"
+    config = BungaloConfig.model_validate(loads(path.read_text()))
+    assert config.slack.channel == "#home"
+    assert config.backups.slack_channel == "#backups"
+    assert config.iphoto and config.iphoto.slack_channel == "#backups"
+    assert config.home_assistant.slack_channel is None
+    assert config.nut.slack_channel is None
+
+
+@pytest.mark.parametrize("value", ["", "#", "#wrong channel", "backups"])
+def test_invalid_backup_channel(value):
+    with pytest.raises(ValidationError, match="slack_channel"):
+        RemoteBackupConfig(sync=[], slack_channel=value)
