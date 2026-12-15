@@ -5,14 +5,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.version_size import AssetVersionSize
 
-from bungalo.backups.iphoto import _PhotoService, iPhotoSync
+from bungalo.backups.iphoto import iPhotoSync
 
 
 def test_apple_frame_header() -> None:
     """Regression guard for Apple's 503 when the sign-in request lacks a frame ID."""
-    service = _PhotoService.__new__(_PhotoService)
+    service = PyiCloudService.__new__(PyiCloudService)
+    service.domain = "com"
     service.client_id = "test-client"
     service.session_data = {"scnt": "test-session"}
     headers = service._get_auth_headers({"Accept": "application/json"})
@@ -87,9 +89,10 @@ async def test_login_does_not_block_dashboard(syncer: iPhotoSync) -> None:
 
     def login(**kwargs):
         assert get_ident() != loop_thread
+        assert kwargs["password_provider"]() == syncer.password
         return SimpleNamespace(requires_2fa=False, requires_2sa=False)
 
-    with patch("bungalo.backups.iphoto._PhotoService", side_effect=login):
+    with patch("bungalo.backups.iphoto.PyiCloudService", side_effect=login):
         await syncer.icloud_login()
 
 
@@ -121,3 +124,19 @@ def test_interrupted_nas_copy_is_retried(syncer: iPhotoSync, tmp_path: Path) -> 
         syncer.sync_photo(MagicMock(), item)
         assert fetch.call_count == 2
         assert destination.read_bytes() == b"complete"
+
+
+@pytest.mark.asyncio
+async def test_two_factor_requests_device_prompt(syncer: iPhotoSync) -> None:
+    """Regression guard for a dashboard task appearing without an Apple prompt."""
+    client = MagicMock(spec=PyiCloudService)
+    client.trigger_push_notification.return_value = True
+    client.validate_2fa_code.return_value = True
+    task = AsyncMock()
+    task.wait.return_value = "123456"
+    with patch("bungalo.backups.iphoto.AppManager.get") as manager:
+        manager.return_value.create_task = AsyncMock(return_value=task)
+        await syncer.request_2fa(client)
+    client.trigger_push_notification.assert_called_once_with()
+    client.validate_2fa_code.assert_called_once_with("123456")
+    task.mark_completed.assert_awaited_once()

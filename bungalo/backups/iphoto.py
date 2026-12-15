@@ -9,14 +9,11 @@ from time import monotonic
 from traceback import format_exc
 from typing import Iterator
 
-from foundation.core import identity
 from icloudpd import download, exif_datetime
 from icloudpd.paths import clean_filename
 from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.exceptions import PyiCloudFailedLoginException
-from pyicloud_ipd.file_match import FileMatchPolicy
 from pyicloud_ipd.item_type import AssetItemType
-from pyicloud_ipd.raw_policy import RawTreatmentPolicy
 from pyicloud_ipd.services.photos import PhotoAlbum, PhotoAsset
 from pyicloud_ipd.version_size import AssetVersionSize
 from tzlocal import get_localzone
@@ -30,16 +27,6 @@ from bungalo.logger import CONSOLE, LOGGER
 from bungalo.slack import SlackClient
 
 FOLDER_STRUCTURE = "{:%Y/%m/%d}"
-
-
-class _PhotoService(PyiCloudService):
-    def _get_auth_headers(
-        self, overrides: dict[str, str] | None = None
-    ) -> dict[str, str]:
-        # Apple rejects sign-in without the frame ID (icloudpd PR #1559).
-        headers = super()._get_auth_headers(overrides)
-        headers["X-Apple-Frame-Id"] = self.client_id
-        return headers
 
 
 @dataclass
@@ -189,7 +176,8 @@ class iPhotoSync:
                 photo=photo_payload.photo,
                 download_path=str(download_path),
                 version=version,
-                size=AssetVersionSize.ORIGINAL,
+                size=self.photo_size,
+                filename_builder=lambda photo: clean_filename(photo.filename),
             )
             LOGGER.debug("Download duration: %s", datetime.now() - start_time)
             if not download_result:
@@ -243,7 +231,6 @@ class iPhotoSync:
         """
         Authenticate with iCloud services.
 
-        :param cookie_directory: Directory to store authentication cookies
         :return: Authenticated iCloud service instance
         :raises Exception: If authentication fails
         """
@@ -251,14 +238,10 @@ class iPhotoSync:
 
         try:
             icloud = await asyncio.to_thread(
-                _PhotoService,
-                filename_cleaner=clean_filename,
-                lp_filename_generator=identity,
+                PyiCloudService,
                 domain="com",
-                raw_policy=RawTreatmentPolicy.AS_IS,
-                file_match_policy=FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX,
                 apple_id=self.username,
-                password=self.password,
+                password_provider=lambda: self.password,
                 cookie_directory=str(self.cookie_path),
                 client_id=self.client_id,
             )
@@ -279,13 +262,13 @@ class iPhotoSync:
 
     async def request_2fa(self, icloud: PyiCloudService) -> None:
         """
-        Request and validate two-factor authentication through Slack interaction.
-        With the modern 2FA approach, a code is automatically sent to trusted devices.
-        We just need to get the code from the user and validate it.
+        Ask Apple to prompt trusted devices and validate the dashboard response.
 
         :param icloud: Authenticated iCloud service instance
         :raises Exception: If 2FA validation fails
         """
+        if not await asyncio.to_thread(icloud.trigger_push_notification):
+            LOGGER.warning("Apple did not confirm delivery of a verification prompt")
         app_manager = AppManager.get()
         task = await app_manager.create_task(
             title="iCloud Two-Factor Authentication",
