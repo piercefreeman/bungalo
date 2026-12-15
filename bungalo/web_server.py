@@ -1,31 +1,29 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from pathlib import Path
+
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.base import RequestResponseEndpoint
 
 from bungalo.app_manager import AppManager, TaskNotFoundError
+from bungalo.config.config import RootConfig
 
-app = FastAPI(title="Bungalo Control Plane")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+FRONTEND = Path(__file__).resolve().parents[1] / "frontend" / "out"
+router = APIRouter()
 
 
 class TaskSubmission(BaseModel):
     value: str
 
 
-@app.get("/api/state")
+@router.get("/api/state")
 async def read_state():
     manager = AppManager.get()
     return await manager.get_state()
 
 
-@app.get("/api/tasks/{task_id}")
+@router.get("/api/tasks/{task_id}")
 async def read_task(task_id: str):
     manager = AppManager.get()
     state = await manager.get_state()
@@ -35,7 +33,7 @@ async def read_task(task_id: str):
     return task
 
 
-@app.post("/api/tasks/{task_id}")
+@router.post("/api/tasks/{task_id}")
 async def submit_task(task_id: str, submission: TaskSubmission):
     manager = AppManager.get()
     try:
@@ -45,9 +43,39 @@ async def submit_task(task_id: str, submission: TaskSubmission):
     return {"status": "submitted"}
 
 
-@app.get("/healthz")
+@router.get("/healthz")
 async def healthcheck():
     return {"status": "ok"}
 
 
-__all__ = ["app"]
+def create_app(root: RootConfig, port: int) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    clients = {str(ip) for ip in root.dashboard_clients}
+    host = root.self_ip if port == 80 else f"{root.self_ip}:{port}"
+    origin = f"http://{host}"
+
+    @app.middleware("http")
+    async def authorize(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        # The interface authenticates the peer. Never trust forwarded identity headers.
+        if not request.client or request.client.host not in clients:
+            return Response(status_code=403)
+        if request.headers.get("host") != host:
+            return Response(status_code=403)
+        source = request.headers.get("origin")
+        if (source is not None or request.method == "POST") and source != origin:
+            return Response(status_code=403)
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app.include_router(router)
+
+    @app.get("/tasks/{task_id}")
+    async def task_page(task_id: str):
+        return FileResponse(FRONTEND / "tasks.html")
+
+    app.mount("/", StaticFiles(directory=FRONTEND, html=True))
+    return app

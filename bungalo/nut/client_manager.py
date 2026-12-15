@@ -26,7 +26,6 @@ class ClientManager:
     async def shutdown_clients(self) -> None:
         """
         SSH into each client machine and initiate a shutdown.
-        Uses SSL certificates for authentication.
         """
         for client in self.clients:
             try:
@@ -34,9 +33,7 @@ class ClientManager:
                     client.hostname,
                     client.username,
                 ) as conn:
-                    # Use shutdown command appropriate for the client OS
-                    # This assumes Linux/Unix-like systems
-                    await conn.run("sudo shutdown -h now", timeout=10)
+                    await conn.run("sudo shutdown -h now", timeout=10, check=True)
             except Exception as e:
                 CONSOLE.print(f"Failed to shutdown {client.hostname}: {str(e)}")
 
@@ -78,7 +75,7 @@ class ClientManager:
                     client.hostname, client.username
                 ) as conn:
                     # Try to execute a simple command to verify connection
-                    await conn.run('echo "Connection test"', timeout=10)
+                    await conn.run('echo "Connection test"', timeout=10, check=True)
                     results[key] = True
                     CONSOLE.print(
                         f"[green]SSH health check succeeded for {key}[/green]"

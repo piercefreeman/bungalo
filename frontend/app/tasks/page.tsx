@@ -8,11 +8,7 @@ import { loadTask, type TaskState } from "@/lib/api";
 import { TaskCard } from "@/components/task-card";
 import { Button } from "@/components/ui/button";
 
-export default function TaskPage({
-  params,
-}: {
-  params: { taskId: string };
-}) {
+export default function TaskPage() {
   const router = useRouter();
   const [task, setTask] = useState<TaskState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -20,7 +16,7 @@ export default function TaskPage({
   useEffect(() => {
     const doLoad = async () => {
       try {
-        const next = await loadTask(params.taskId);
+        const next = await loadTask(window.location.pathname.slice("/tasks/".length));
         setTask(next);
         setError(null);
       } catch (err) {
@@ -31,7 +27,7 @@ export default function TaskPage({
     };
 
     doLoad();
-  }, [params.taskId]);
+  }, []);
 
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col gap-8 px-6 py-12">

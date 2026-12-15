@@ -11,7 +11,7 @@ from bungalo.backups.remote import main as remote_main
 from bungalo.backups.validation import main as remote_validation_main
 from bungalo.config import BungaloConfig
 from bungalo.constants import DEFAULT_CONFIG_FILE
-from bungalo.dashboard import start_dashboard_services
+from bungalo.dashboard import serve_dashboard
 from bungalo.io import async_to_sync
 from bungalo.media_ingest.service import run_media_ingest
 from bungalo.nut.cli import main as battery_main
@@ -31,41 +31,16 @@ async def run_all():
     """Run all bungalo workflows."""
     config = get_config()
 
-    dashboard_port_raw = os.environ.get("BUNGALO_NEXT_PORT")
-    try:
-        dashboard_port = int(dashboard_port_raw) if dashboard_port_raw else 80
-    except ValueError:
-        dashboard_port = 80
-    api_port_raw = os.environ.get("BUNGALO_API_PORT")
-    try:
-        api_port = int(api_port_raw) if api_port_raw else 5006
-    except ValueError:
-        api_port = 5006
-
-    external_host = config.root.self_ip or os.environ.get("BUNGALO_EXTERNAL_HOST")
-    if config.root.self_ip:
-        os.environ["BUNGALO_EXTERNAL_HOST"] = config.root.self_ip
-
-    os.environ.setdefault("BUNGALO_API_HOST", "0.0.0.0")
-
-    if external_host:
-        os.environ.setdefault(
-            "NEXT_PUBLIC_API_BASE", f"http://{external_host}:{api_port}"
-        )
-
-    dashboard_host = external_host or "127.0.0.1"
-    os.environ.setdefault(
-        "BUNGALO_DASHBOARD_URL", f"http://{dashboard_host}:{dashboard_port}"
-    )
-    AppManager.get()  # Ensure singleton initializes with dashboard URL
-
     tasks = [
-        start_dashboard_services(),
         battery_main(config),
         iphoto_main(config),
         remote_main(config),
         remote_validation_main(config),
     ]
+    if config.root.dashboard_clients:
+        port = int(os.environ.get("BUNGALO_NEXT_PORT", "80"))
+        AppManager.get().dashboard_base_url = f"http://{config.root.self_ip}:{port}"
+        tasks.append(serve_dashboard(config.root, port))
     if config.media_server and config.media_server.plugin == "jellyfin":
         tasks.append(jellyfin_main(config))
     if config.home_assistant.enabled:

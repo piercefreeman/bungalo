@@ -1,5 +1,6 @@
 import re
 from datetime import timedelta
+from ipaddress import IPv4Address, IPv4Network
 from typing import Annotated, Literal, Sequence
 from urllib.parse import urlsplit
 
@@ -18,6 +19,17 @@ class RootConfig(BaseSettings):
     """
 
     self_ip: str | None = None
+    dashboard_clients: list[IPv4Address] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_dashboard(self):
+        if self.dashboard_clients:
+            tailnet = IPv4Network("100.64.0.0/10")
+            if not self.self_ip or IPv4Address(self.self_ip) not in tailnet:
+                raise ValueError("Dashboard requires a Tailscale IPv4 self_ip")
+            if any(ip not in tailnet for ip in self.dashboard_clients):
+                raise ValueError("Dashboard clients must be Tailscale IPv4 addresses")
+        return self
 
 
 class ManagedHardware(BaseSettings):
@@ -27,6 +39,7 @@ class ManagedHardware(BaseSettings):
 
 
 class NutConfig(BaseSettings):
+    external: bool = False
     slack_channel: SlackChannel | None = None
     shutdown_threshold: int = 20  # Shutdown when battery below 20%
     startup_threshold: int = 50  # Start back up when battery above 50%

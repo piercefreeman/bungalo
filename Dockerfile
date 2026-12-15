@@ -2,10 +2,10 @@
 FROM node:20-bullseye AS frontend_build
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 COPY frontend/ .
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build && rm -rf .next/cache
+RUN npm run build
 
 # Install uv
 FROM rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 AS rclone
@@ -24,12 +24,6 @@ RUN apt-get update && apt-get install -y \
     iptables \
     supervisor \
     && rm -rf /var/lib/apt/lists/*
-
-# Copy Node runtime from build stage
-COPY --from=frontend_build /usr/local/bin/node /usr/local/bin/node
-COPY --from=frontend_build /usr/local/bin/npm /usr/local/bin/npm
-COPY --from=frontend_build /usr/local/bin/npx /usr/local/bin/npx
-COPY --from=frontend_build /usr/local/lib/node_modules /usr/local/lib/node_modules
 
 # Set up NUT user and permissions
 RUN groupadd -g 999 nut || true && \
@@ -58,15 +52,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Copy the project into the image
 ADD . /app
 
-# Copy frontend build artifacts
-COPY --from=frontend_build /app/frontend/.next /app/frontend/.next
-COPY --from=frontend_build /app/frontend/public /app/frontend/public
-COPY --from=frontend_build /app/frontend/package.json /app/frontend/package.json
-COPY --from=frontend_build /app/frontend/server-entry.js /app/frontend/server-entry.js
-
-# Ensure Next.js standalone bundle has access to its static assets
-RUN mkdir -p /app/frontend/.next/standalone/.next \
-    && cp -r /app/frontend/.next/static /app/frontend/.next/standalone/.next/static
+COPY --from=frontend_build /app/frontend/out /app/frontend/out
 
 # Sync the project
 RUN --mount=type=cache,target=/root/.cache/uv \

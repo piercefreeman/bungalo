@@ -26,7 +26,7 @@ curl https://raw.githubusercontent.com/piercefreeman/bungalo/refs/heads/main/set
 
 The `nut` module provides support for polling for the current status of UPS systems. It's a widely supported utility so should be supported by most devices; in our case a CyberPower CP1500PFCRM2U.
 
-During bootstrapping we will write the necessary system files for NUT so the syscontrol daemons can launch and start polling. This has the added benefit of turning the server into a NUT server so supported NUT clients can access the UPS status over the network and/or trap commands instead of requiring the server to manage every operation itself.
+Bungalo polls `ups@localhost`. The default installation starts NUT in the container. To keep USB access with a dedicated host driver, set `external = true` in `[nut]` after following the [UPS setup and migration guide](docs/ups.md).
 
 During steady state operation, we poll for the UPS status from our locally running NUT daemon every 10s. When the total charge dips below the `nut_shutdown_threshold` threshold, we will perform an ssh shutdown into the network devices so they have time to shutdown gracefully without data loss.
 
@@ -79,17 +79,18 @@ Use a dedicated NAS destination: `sync` mirrors the source, including deleting d
 
 ### Authorized Keys
 
-The `SSHManager` manages a local bungalo ssh credential that we place into the bungalo owned folder at `~/.bungalo`.
+Before upgrading, pin the verified SSH host keys of all UPS clients in `~/.bungalo/ssh/ups-known_hosts`. A missing or changed key prevents remote shutdown. See [UPS access](docs/ups.md) for the health check and key restrictions.
 
 ### Config
 
 To configure the server behavior, add a config file to: `~/.bungalo/config.toml`. See `config.example.toml` for the expected format.
 
-If you access the dashboard over a different interface (for example, through Tailscale), set the optional `root.self_ip` field so Slack links point at a reachable address:
+The dashboard is disabled until you explicitly allow client devices. Set the Linux server’s Tailscale IPv4 address and list the Tailscale IPv4 addresses of the devices you use to administer it.
 
 ```toml
 [root]
 self_ip = "100.68.0.12"
+dashboard_clients = ["100.68.0.14"]
 ```
 
 ### Slack Integration
@@ -118,21 +119,11 @@ Omitting `slack_channel` uses the default channel. If delivery fails, Bungalo lo
 
 ### Dashboard
 
-Launching `bungalo run-all` now boots two companion services:
+Open `http://100.68.0.12/` using your own server address. Use that exact IP in the URL. Both dashboard and API share this origin on port 80 (`BUNGALO_NEXT_PORT` overrides the port). The old API port 5006 is closed. Tailnet policy must also permit the connection.
 
-- A FastAPI control plane (`bungalo/web_server.py`) that surfaces runtime state and accepts task responses.
-- A Next.js dashboard in `frontend/` powered by shadcn components for a monochrome, serif UI.
+Bungalo binds the socket to `tailscale0` and the server IP. Tailscale authenticates devices and encrypts traffic. Bungalo checks the actual peer address against `dashboard_clients`, ignores forwarded identities and rejects cross-origin submissions. Review the list when replacing or removing a device. A missing interface leaves the listener closed while the other services run.
 
-Make sure Node.js is available and install dependencies once:
-
-```bash
-cd frontend
-npm install
-```
-
-Environment variables allow overrides, but by default the API listens on `0.0.0.0:5006` and the dashboard on `0.0.0.0:80`.
-
-Set `[root].self_ip` (or export `BUNGALO_EXTERNAL_HOST`) if you want Slack links and the dashboard itself to use a Tailscale or other reachable address; both FastAPI and Next.js bind to `0.0.0.0` inside the container, so advertising the correct hostname ensures browsers connect to the right place.
+The Docker build includes the static frontend. For a source install, run `npm ci && npm run build` in `frontend/` before starting Bungalo.
 
 ### Media Server
 
@@ -283,7 +274,7 @@ make test -- -k test_fully_parameterized_config
 
 2. Create your config file at `~/.bungalo/config.toml` (see Config section below)
 
-3. Run the container in privileged mode to access USB devices. See `setup.sh` for the latest command that's run during auto-setup.
+3. The bundled deployment uses privileged mode for nested Docker. See `setup.sh` for the latest command that's run during auto-setup.
 
    ```bash
    docker rm -f bungalo
@@ -303,7 +294,7 @@ make test -- -k test_fully_parameterized_config
    ```
 
    The flags explained:
-   - `--privileged`: Required for USB device access and Docker-in-Docker
+   - `--privileged`: Used by the bundled Docker-in-Docker deployment. A standalone NUT driver only needs access to its UPS device.
    - `--network host`: Allows direct access to host network for SSH operations
    - `-v /var/run/docker.sock:/var/run/docker.sock`: **No longer needed** - we use Docker-in-Docker for Jellyfin instead of the host daemon
    - `-v ~/.bungalo:/root/.bungalo`: Mounts your config directory

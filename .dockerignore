@@ -1,2 +1,6 @@
 .venv
 .ruff_cache
+frontend/node_modules
+frontend/out
+frontend/.next
+.git

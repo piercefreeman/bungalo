@@ -33,46 +33,31 @@ async def main(config: BungaloConfig):
         detail="Initializing UPS monitoring service",
     )
 
-    # Run bootstrap, poll, and healthcheck tasks concurrently
-    if sys.platform == "linux":
-        await asyncio.gather(
+    tasks = [
+        poll_task(
+            client_manager,
+            slack_client,
+            config,
+            app_manager=app_manager,
+            service_name=service_name,
+        ),
+        healthcheck_task(
+            client_manager,
+            slack_client,
+            app_manager=app_manager,
+            service_name=service_name,
+        ),
+    ]
+    if sys.platform == "linux" and not config.nut.external:
+        tasks.append(
             bootstrap_task(
                 slack_client,
                 config.nut.bootstrap_retry_interval,
                 app_manager=app_manager,
                 service_name=service_name,
-            ),
-            poll_task(
-                client_manager,
-                slack_client,
-                config,
-                app_manager=app_manager,
-                service_name=service_name,
-            ),
-            healthcheck_task(
-                client_manager,
-                slack_client,
-                app_manager=app_manager,
-                service_name=service_name,
-            ),
+            )
         )
-    else:
-        # Skip bootstrap on non-Linux platforms
-        await asyncio.gather(
-            poll_task(
-                client_manager,
-                slack_client,
-                config,
-                app_manager=app_manager,
-                service_name=service_name,
-            ),
-            healthcheck_task(
-                client_manager,
-                slack_client,
-                app_manager=app_manager,
-                service_name=service_name,
-            ),
-        )
+    await asyncio.gather(*tasks)
 
 
 async def bootstrap_task(
