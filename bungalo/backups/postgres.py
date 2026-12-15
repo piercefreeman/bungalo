@@ -127,14 +127,14 @@ async def backup(job: PostgresBackup, endpoint: SFTPEndpoint, config: Path) -> s
 
 
 # Recreate the source bootstrap role when membership grants rely on its special privileges.
-_RESTORE = """
+_RESTORE = r"""
 cd "$(mktemp -d)"
 tar -xf - globals.sql database.dump || exit 10
 export PGUSER="${4:-$1}" PGHOST="$PWD"
 if [ -n "$4" ]; then
     # initdb creates this role. Replay its attributes and every grant unchanged.
     awk -v role="$4" '
-        $0 == "CREATE ROLE " role ";" { found++; next }
+        $0 == "CREATE ROLE " role ";" || $0 == "CREATE ROLE \"" role "\";" { found++; next }
         { print }
         END { if (found != 1) exit 1 }
     ' globals.sql > roles.sql || exit 11
