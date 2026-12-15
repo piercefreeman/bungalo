@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 from bungalo import ready
 from bungalo.config import BungaloConfig
 from bungalo.constants import Service
+from bungalo.plugins import base
+from bungalo.plugins.registry import enabled_plugins
 
 
 def test_require_configured_services(monkeypatch):
@@ -26,16 +28,20 @@ def test_require_configured_services(monkeypatch):
     check.side_effect = [
         "bungalo-ups",
         names,
+        "",
+        names,
+        "OL",
         "0.0.0.0:80",
         names,
-        "100.64.0.1%tailscale0:80",
         "OL",
+        "100.64.0.1%tailscale0:80",
     ]
+    assert not ready.ready()
     assert not ready.ready()
     assert not ready.ready()
     assert ready.ready()
 
-    assert check.call_args.args[0][2] == Service.UPS.container_name
+    assert check.call_args_list[-2].args[0][2] == Service.UPS.container_name
 
 
 def test_plugin_containers_and_ports(monkeypatch):
@@ -59,10 +65,15 @@ def test_plugin_containers_and_ports(monkeypatch):
             ),
         )
     )
-    assert cfg.roles == [Service.UPS, Service.WORKER]
+    assert {p.service for p in enabled_plugins(cfg)} == {
+        Service.UPS,
+        Service.WORKER,
+        Service.HOME_ASSISTANT,
+        Service.JELLYFIN,
+    }
     monkeypatch.setattr(ready, "get_config", lambda: cfg)
     connect = MagicMock()
-    monkeypatch.setattr(ready.socket, "create_connection", connect)
+    monkeypatch.setattr(base.socket, "create_connection", connect)
     names = "bungalo-ups\nbungalo-worker\nbungalo-home-assistant\nbungalo-jellyfin"
     check = MagicMock(side_effect=[names, names + "\nbungalo-matter-server", "OL"])
     monkeypatch.setattr(ready.subprocess, "check_output", check)

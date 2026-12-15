@@ -1,14 +1,17 @@
 import asyncio
 import os
 import shutil
+from contextlib import AsyncExitStack
 from importlib import resources
 from pathlib import Path
 
+from bungalo import ipc
 from bungalo.app_manager import AppManager
 from bungalo.config import BungaloConfig
 from bungalo.config.config import HomeAssistantConfig
-from bungalo.constants import Service
+from bungalo.constants import MATTER_PORT, Service
 from bungalo.logger import CONSOLE
+from bungalo.plugins.base import Helpers, Integration, port_ready
 from bungalo.slack import SlackClient, notice
 
 HOME_ASSISTANT_IMAGE = (
@@ -209,6 +212,14 @@ def _home_assistant_command(
     return docker_cmd
 
 
+async def _stop_container(name: str, waiter: asyncio.Task[int]) -> None:
+    try:
+        await _remove_existing_container(name)
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
 async def run_home_assistant(config: BungaloConfig) -> None:
     """
     Launch the Home Assistant and Matter Server containers via Docker-in-Docker.
@@ -235,45 +246,44 @@ async def run_home_assistant(config: BungaloConfig) -> None:
     await _pull_image(MATTER_SERVER_IMAGE, service_name, app_manager)
     await _pull_image(HOME_ASSISTANT_IMAGE, service_name, app_manager)
 
-    # Start Matter Server first so it's ready when HA boots
-    matter_process = await _start_matter_server(matter_data_dir)
+    cleanup = AsyncExitStack()
+    try:
+        # Start Matter Server first so it's ready when HA boots
+        matter_process = await _start_matter_server(matter_data_dir)
+        matter = asyncio.create_task(matter_process.wait())
+        cleanup.push_async_callback(_stop_container, MATTER_CONTAINER_NAME, matter)
 
-    docker_cmd = _home_assistant_command(config_dir, ha_config, slack_client.channel_id)
+        docker_cmd = _home_assistant_command(
+            config_dir, ha_config, slack_client.channel_id
+        )
 
-    CONSOLE.print(f"Starting Home Assistant container '{CONTAINER_NAME}'")
-    await _remove_existing_container(CONTAINER_NAME)
-    await app_manager.update_service(
-        service_name,
-        state="running",
-        detail="Home Assistant running",
-    )
-    ha_process = await asyncio.create_subprocess_exec(*docker_cmd)
-
-    ha_port = ha_config.port
-    ha_host = os.environ.get("HOME_ASSISTANT_EXTERNAL_HOST") or (
-        f"http://{config.root.self_ip}:{ha_port}"
-        if config.root.self_ip
-        else f"http://127.0.0.1:{ha_port}"
-    )
-    await slack_client.create_status(notice("Home Assistant", "Starting", url=ha_host))
-
-    # Wait for either container to exit
-    done, _ = await asyncio.wait(
-        [
-            asyncio.create_task(ha_process.wait()),
-            asyncio.create_task(matter_process.wait()),
-        ],
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-
-    # If HA exited, clean up Matter Server too
-    if ha_process.returncode is not None:
-        await _remove_existing_container(MATTER_CONTAINER_NAME)
-        returncode = ha_process.returncode
-    else:
-        # Matter Server exited unexpectedly — report but keep HA running
+        CONSOLE.print(f"Starting Home Assistant container '{CONTAINER_NAME}'")
         await _remove_existing_container(CONTAINER_NAME)
-        returncode = matter_process.returncode
+        await app_manager.update_service(
+            service_name,
+            state="running",
+            detail="Home Assistant running",
+        )
+        ha_process = await asyncio.create_subprocess_exec(*docker_cmd)
+        assistant = asyncio.create_task(ha_process.wait())
+        cleanup.push_async_callback(_stop_container, CONTAINER_NAME, assistant)
+
+        ha_port = ha_config.port
+        ha_host = os.environ.get("HOME_ASSISTANT_EXTERNAL_HOST") or (
+            f"http://{config.root.self_ip}:{ha_port}"
+            if config.root.self_ip
+            else f"http://127.0.0.1:{ha_port}"
+        )
+        await slack_client.create_status(
+            notice("Home Assistant", "Starting", url=ha_host)
+        )
+
+        done, _ = await asyncio.wait(
+            (assistant, matter), return_when=asyncio.FIRST_COMPLETED
+        )
+        returncode = (assistant if assistant in done else matter).result()
+    finally:
+        await cleanup.aclose()
 
     if returncode:
         await app_manager.update_service(
@@ -287,3 +297,35 @@ async def run_home_assistant(config: BungaloConfig) -> None:
         state="completed",
         detail="Home Assistant stopped",
     )
+
+
+async def bluez_proxy():
+    directory = ipc.RUN / "bluez"
+    directory.mkdir(mode=0o755, exist_ok=True)
+    process = await asyncio.create_subprocess_exec(
+        "setpriv",
+        "--bounding-set=-all",
+        "--no-new-privs",
+        "xdg-dbus-proxy",
+        "unix:path=/run/dbus/system_bus_socket",
+        str(directory / "system_bus_socket"),
+        "--filter",
+        "--talk=org.bluez",
+    )
+    await process.wait()
+
+
+def helpers(_: BungaloConfig) -> Helpers:
+    if Path("/run/dbus/system_bus_socket").is_socket():
+        yield "BlueZ filter", bluez_proxy
+
+
+PLUGIN = Integration(
+    service=Service.HOME_ASSISTANT,
+    companions=(Service.MATTER_SERVER,),
+    enabled=lambda config: config.home_assistant.enabled,
+    start=run_home_assistant,
+    helpers=helpers,
+    ready=lambda config: port_ready(config.home_assistant.port)
+    and port_ready(MATTER_PORT),
+)

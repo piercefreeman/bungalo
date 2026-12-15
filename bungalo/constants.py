@@ -1,6 +1,5 @@
 import os
 from enum import StrEnum
-from typing import Literal
 
 
 class Service(StrEnum):
@@ -16,8 +15,6 @@ class Service(StrEnum):
     def container_name(self) -> str:
         return f"bungalo-{self.value}"
 
-
-Role = Literal[Service.WEB, Service.WORKER, Service.UPS, Service.POWER]
 
 JELLYFIN_PORT = 8096
 MATTER_PORT = 5580

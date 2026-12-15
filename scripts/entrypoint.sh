@@ -36,9 +36,6 @@ BUNGALO_RUNTIME=$(docker image inspect --format '{{.Id}}' "$tag")
 export BUNGALO_RUNTIME
 docker network inspect bungalo-egress >/dev/null 2>&1 ||
     docker network create --opt com.docker.network.bridge.enable_icc=false bungalo-egress
-for role in web worker power ups; do
-    docker rm "bungalo-$role" >/dev/null 2>&1 || true
-done
 /app/.venv/bin/bungalo run-all &
 supervisor=$!
 wait -n "$daemon" "$supervisor"

@@ -11,6 +11,7 @@ from bungalo.config.config import MediaServerConfig
 from bungalo.config.endpoints import NASEndpoint
 from bungalo.constants import JELLYFIN_PORT, Service
 from bungalo.logger import CONSOLE
+from bungalo.plugins.base import Integration, port_ready
 from bungalo.slack import SlackClient, notice
 
 JELLYFIN_IMAGE = "jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
@@ -378,3 +379,11 @@ def _media_volumes(
         )
 
     return volume_args
+
+
+PLUGIN = Integration(
+    service=Service.JELLYFIN,
+    enabled=lambda config: config.media_server is not None,
+    start=run_jellyfin,
+    ready=lambda _: port_ready(JELLYFIN_PORT),
+)

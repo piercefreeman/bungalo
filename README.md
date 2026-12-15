@@ -343,6 +343,12 @@ These workloads run as non-root users with read-only root filesystems, all capab
 
 Home Assistant, Matter and Jellyfin remain separate host-networked containers. None runs privileged. The dashboard allowlist covers only the Bungalo dashboard and API. The worker, UPS and power helper share an outbound bridge with inter-container traffic disabled. Application startup reuses the host Docker bridge when present and places these workloads on a separate subnet.
 
+### Defining a plugin
+
+Define `PLUGIN` in its module under [bungalo/plugins](bungalo/plugins) and add it to [the registry](bungalo/plugins/registry.py). Use `Workload` for a Bungalo child or `Integration` for a service that manages its own image. The launcher and readiness check use the same enabled plugins. Home Assistant declares Matter as a companion because it manages both processes.
+
+A workload’s `configure` function runs in the privileged launcher. It selects mounts and returns the exact model that the child’s `run` function receives. Mounts default to read-only. See [the dashboard plugin](bungalo/plugins/web.py) for an example.
+
 ### Upgrade checks
 
 Retain the previous stopped container with automatic restart disabled until the checks pass. Wait for a gap between transfers and confirm mains power before stopping the old launcher. Use the nested daemon for inspection.
