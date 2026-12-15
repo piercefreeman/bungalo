@@ -6,8 +6,22 @@ from typing import Optional
 
 from asyncssh import connect as asyncssh_connect
 
+from bungalo.config.endpoints import SFTPEndpoint
 from bungalo.constants import DEFAULT_SSH_KEY_PATH
 from bungalo.logger import CONSOLE, LOGGER
+
+
+def connect_endpoint(endpoint: SFTPEndpoint):
+    """Use the configured backup key and pinned host keys for remote commands."""
+    return asyncssh_connect(
+        endpoint.host,
+        port=endpoint.port,
+        username=endpoint.username,
+        client_keys=[os.path.expanduser(endpoint.key_file)],
+        known_hosts=os.path.expanduser(endpoint.known_hosts_file),
+        connect_timeout=15,
+        keepalive_interval=30,
+    )
 
 
 class SSHManager:

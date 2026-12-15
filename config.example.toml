@@ -47,6 +47,20 @@ self_ip = "100.64.0.10"
   src = "nas:unifi-nas://Common_Drive"
   dst = "b2:b2-us://bungalo-nas-us/common_drive"
 
+# Optional. Use the SSH endpoint above with command access. Set encrypt_key on
+# the B2 endpoint before sending sensitive data, and protect the NAS folder.
+# [[backups.postgres]]
+#   name = "studio"
+#   ssh_endpoint = "remote-server"
+#   database = "studio"
+#   user = "postgres"
+#   container = "studio-db"  # omit to run the dump tools on the SSH host
+#   output = "nas:unifi-nas://Common_Drive/postgres"
+#   restore_image = "postgres:16"  # match the source major version and extensions
+#   check_sql = "SELECT EXISTS (SELECT 1 FROM public.projects)"
+#   interval = "PT6H"
+#   restore_interval = "P7D"
+
 [iphoto]
   username = "your_username"
   password = "your_password"

@@ -6,7 +6,6 @@ and uploads go straight from the box to Studio with curl.
 
 import asyncio
 import json
-import os
 import re
 import shlex
 from collections.abc import AsyncIterator
@@ -22,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 from bungalo.config.endpoints import SFTPEndpoint
 from bungalo.logger import LOGGER
 from bungalo.media_ingest.state import UploadSessionID
+from bungalo.ssh import connect_endpoint
 
 # Studio's video formats (editor/core/media.py); it refuses anything else.
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mxf")
@@ -600,14 +600,5 @@ def _parse_upload(body: str) -> StudioUpload:
 @asynccontextmanager
 async def connect_box(endpoint: SFTPEndpoint) -> AsyncIterator[Box]:
     """Open an SSH session to the box, verifying its host key."""
-    async with asyncssh.connect(
-        endpoint.host,
-        port=endpoint.port,
-        username=endpoint.username,
-        client_keys=[os.path.expanduser(endpoint.key_file)],
-        known_hosts=os.path.expanduser(endpoint.known_hosts_file),
-        connect_timeout=15,
-        # Uploads can run for hours without any output on the channel.
-        keepalive_interval=30,
-    ) as connection:
+    async with connect_endpoint(endpoint) as connection:
         yield Box(connection)
