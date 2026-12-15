@@ -158,7 +158,9 @@ Use `all` instead of numbers to send everything. The link's origin must match `s
 
 After a video uploads, Bungalo asks in the same thread whether to remove it from the volume. Reply exactly `DELETE` after the latest list to permanently remove the videos on it. Each file is checked again on the Mac as it's removed, and left alone if it changed or its disk was swapped. Network shares have no disk ID to check, so Bungalo won't offer to delete from them. Only the video files are removed, so sidecar files stay. For a volume that's transcoded, Studio has the transcoded version, not the original. Anyone who can post in the channel can confirm a delete.
 
-Frames are extracted on the Mac, and `curl` uploads directly from the Mac to Studio in parts, so video never passes through the Bungalo server. A part that fails is retried, and if an upload stops, even across a Bungalo restart, commenting again with the same link sends only the parts Studio doesn't have. Before each upload Bungalo confirms the same disk is mounted and the file is unchanged. Upload links are never written to its state file or logs, but they do stay visible in the Slack thread until they expire or are revoked in Studio.
+Studio issues short-lived URLs for individual parts through `POST /public-upload/{token}/uploads/{id}/parts`. Enable that endpoint before updating Bungalo. The Mac extracts frames and sends the video parts directly to Cloudflare R2 with `curl`. Studio checks and assembles the upload. Only Studio needs R2 credentials.
+
+Bungalo retries failed parts. If an upload stops, even across a restart, commenting again with the same link sends only the missing parts. Before each upload Bungalo confirms the same disk is mounted and the file is unchanged. Neither public links nor signed URLs are saved in Bungalo's state file or logs. The original link stays visible in the Slack thread until it expires or is revoked in Studio.
 
 ```toml
 [[endpoints.sftp]]
