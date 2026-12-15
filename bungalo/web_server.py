@@ -19,12 +19,14 @@ class TaskSubmission(BaseModel):
 
 @router.get("/api/state")
 async def read_state():
+    """Return the service and task snapshot without submitted codes."""
     manager = AppManager.get()
     return await manager.get_state()
 
 
 @router.get("/api/tasks/{task_id}")
 async def read_task(task_id: str):
+    """Resolve a dashboard task or return 404."""
     manager = AppManager.get()
     state = await manager.get_state()
     task = next((task for task in state["tasks"] if task["id"] == task_id), None)
@@ -35,6 +37,7 @@ async def read_task(task_id: str):
 
 @router.post("/api/tasks/{task_id}")
 async def submit_task(task_id: str, submission: TaskSubmission):
+    """Deliver a response to the workflow awaiting this task."""
     manager = AppManager.get()
     try:
         await manager.submit_task_value(task_id, submission.value)
@@ -45,10 +48,18 @@ async def submit_task(task_id: str, submission: TaskSubmission):
 
 @router.get("/healthz")
 async def healthcheck():
+    """Report process availability to an approved device."""
     return {"status": "ok"}
 
 
+@router.get("/tasks/{task_id}")
+async def task_page(task_id: str):
+    """Serve the static task shell for a direct verification link."""
+    return FileResponse(FRONTEND / "tasks.html")
+
+
 def create_app(root: RootConfig, port: int) -> FastAPI:
+    """Authorize the actual socket peer on a Tailscale-bound, proxy-free listener."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     clients = {str(ip) for ip in root.dashboard_clients}
     host = root.self_ip if port == 80 else f"{root.self_ip}:{port}"
@@ -72,10 +83,6 @@ def create_app(root: RootConfig, port: int) -> FastAPI:
         return response
 
     app.include_router(router)
-
-    @app.get("/tasks/{task_id}")
-    async def task_page(task_id: str):
-        return FileResponse(FRONTEND / "tasks.html")
 
     app.mount("/", StaticFiles(directory=FRONTEND, html=True))
     return app

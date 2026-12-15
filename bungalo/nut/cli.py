@@ -13,7 +13,16 @@ from bungalo.nut.client_manager import ClientMachine, ClientManager
 from bungalo.slack import SlackClient, notice
 
 
-async def main(config: BungaloConfig):
+async def _notify(slack_client: SlackClient, message: str) -> None:
+    try:
+        async with asyncio.timeout(5):
+            await slack_client.create_status(message)
+    except Exception:
+        LOGGER.exception("UPS notification failed")
+
+
+async def run_ups_monitor(config: BungaloConfig):
+    """Poll local NUT and check client access independently of USB driver ownership."""
     client_manager = ClientManager(
         [
             ClientMachine(
@@ -67,12 +76,7 @@ async def bootstrap_task(
     app_manager: AppManager | None = None,
     service_name: str = "nut_monitor",
 ):
-    """
-    Continuously attempt to bootstrap NUT with retry logic.
-
-    :param slack_client: Slack client for notifications
-    :param retry_interval: Time to wait between retry attempts
-    """
+    """Start NUT and recover the local driver if telemetry stops."""
     bootstrap_successful = False
 
     while True:
@@ -80,7 +84,7 @@ async def bootstrap_task(
             try:
                 LOGGER.info("Attempting to bootstrap NUT...")
                 await bootstrap_nut()
-                await slack_client.create_status(notice("UPS monitor", "Online"))
+                await _notify(slack_client, notice("UPS monitor", "Online"))
                 if app_manager:
                     await app_manager.update_service(
                         service_name,
@@ -93,8 +97,8 @@ async def bootstrap_task(
                 error_msg = f"Failed to bootstrap NUT: {e}"
                 CONSOLE.print(f"[red]{error_msg}[/red]")
                 LOGGER.error(f"{error_msg}\n{format_exc()}")
-                await slack_client.create_status(
-                    notice("UPS monitor", "Startup failed", str(e))
+                await _notify(
+                    slack_client, notice("UPS monitor", "Startup failed", str(e))
                 )
                 if app_manager:
                     await app_manager.update_service(
@@ -114,7 +118,7 @@ async def bootstrap_task(
                 LOGGER.warning(
                     "NUT is no longer responding, will attempt to re-bootstrap"
                 )
-                await slack_client.create_status(notice("UPS monitor", "Reconnecting"))
+                await _notify(slack_client, notice("UPS monitor", "Reconnecting"))
                 bootstrap_successful = False
                 continue
         except Exception as e:
@@ -140,7 +144,7 @@ async def poll_task(
     app_manager: AppManager | None = None,
     service_name: str = "nut_monitor",
 ):
-    # Wait for NUT to be available before starting to poll
+    """Act on confirmed power readings before attempting notifications."""
     LOGGER.info("Waiting for NUT to be available before starting polling...")
     while True:
         try:
@@ -159,74 +163,41 @@ async def poll_task(
 
     # Update these values based on your NUT server configuration
     monitor = UPSMonitor(host="localhost", port=NUT_SERVER_PORT, ups_name="ups")
-    clients_shutdown = False
+    pending = client_manager.clients
+    attempts = 0
+    async for status in monitor.poll():
+        charge = status.battery_charge
+        on_battery = status.statuses.is_on_battery()
+        if charge is None or on_battery is None:
+            continue
 
-    try:
-        async for status in monitor.poll():
-            CONSOLE.print(f"[green]UPS status changed: {status}[/green]")
-
-            # Handle battery thresholds for client machines
-            if status.battery_charge is None:
-                continue
-
-            if app_manager:
-                human_power = (
-                    "On battery" if status.statuses.is_on_battery() else "On AC"
-                )
-                await app_manager.update_service(
-                    service_name,
-                    state="running",
-                    detail=f"Battery {status.battery_charge}% · {human_power}",
-                )
-
-            # Send a slack message
-            if not clients_shutdown and status.statuses.is_on_battery():
-                await slack_client.create_status(
-                    notice("UPS", f"On battery · {status.battery_charge}% remaining")
-                )
-
-            if (
-                status.battery_charge <= config.nut.shutdown_threshold
-                and not clients_shutdown
-                and status.statuses.is_on_battery()
-            ):
-                LOGGER.warning(
-                    f"Battery at {status.battery_charge}% - below shutdown threshold. "
-                    "Shutting down client machines..."
-                )
-                await client_manager.shutdown_clients()
-                await slack_client.create_status(
-                    notice(
-                        "UPS",
-                        f"Shutting down clients · {status.battery_charge}% remaining",
+        message = None
+        if on_battery and charge <= config.nut.shutdown_threshold:
+            # Only retry on fresh low readings. Power may return between attempts.
+            if pending and attempts < 3:
+                pending = await client_manager.shutdown_clients(pending)
+                attempts += 1
+                message = notice("UPS", f"Shutdown requested · {charge}% remaining")
+                if pending:
+                    message = notice(
+                        "UPS", "Shutdown failed", ", ".join(c.hostname for c in pending)
                     )
-                )
-                clients_shutdown = True
-            elif (
-                status.battery_charge >= config.nut.startup_threshold
-                and clients_shutdown
-                and not status.statuses.is_on_battery()
-            ):
-                LOGGER.info(
-                    f"Battery at {status.battery_charge}% - above startup threshold "
-                    "and on AC power. Waking client machines..."
-                )
-                await client_manager.wake_clients()
-                clients_shutdown = False
-    except Exception as e:
-        error_msg = f"UPS polling encountered an error: {e}"
-        LOGGER.error(f"{error_msg}\n{format_exc()}")
-        await slack_client.create_status(
-            notice("UPS monitor", "Polling failed", str(e))
-        )
+        elif on_battery and not attempts:
+            message = notice("UPS", f"On battery · {charge}% remaining")
+        elif not on_battery and charge >= config.nut.startup_threshold and attempts:
+            await client_manager.wake_clients()
+            attempts = 0
+            pending = client_manager.clients
+
+        if message:
+            await _notify(slack_client, message)
         if app_manager:
+            human_power = "On battery" if on_battery else "On AC"
             await app_manager.update_service(
                 service_name,
-                state="error",
-                detail=error_msg,
+                state="warning" if attempts and pending else "running",
+                detail=f"Battery {charge}% · {human_power}",
             )
-        # The poll method already has retry logic, so this shouldn't normally happen
-        # but if it does, the entire main() function will restart
 
 
 async def healthcheck_task(
@@ -237,12 +208,14 @@ async def healthcheck_task(
     service_name: str = "nut_monitor",
     interval: int = 5 * 60,
 ):
+    """Report unreachable UPS clients without issuing a power command."""
     while True:
         results = await client_manager.healthcheck()
         failed_clients = [client for client, status in results.items() if not status]
         if failed_clients:
-            await slack_client.create_status(
-                notice("UPS monitor", "Clients unreachable", ", ".join(failed_clients))
+            await _notify(
+                slack_client,
+                notice("UPS monitor", "Clients unreachable", ", ".join(failed_clients)),
             )
             if app_manager:
                 await app_manager.update_service(

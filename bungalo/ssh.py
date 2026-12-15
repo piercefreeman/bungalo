@@ -18,12 +18,6 @@ class SSHManager:
     """
 
     def __init__(self, key_path: str = DEFAULT_SSH_KEY_PATH):
-        """
-        Initialize the SSH key manager.
-
-        :param key_path: Path to the SSH private key file
-        """
-        # Expand the path to handle ~
         self.key_path = os.path.expanduser(key_path)
         self.pub_key_path = f"{self.key_path}.pub"
 
@@ -90,15 +84,7 @@ class SSHManager:
 
     @asynccontextmanager
     async def connect(self, hostname: str, username: str, timeout: float = 10):
-        """
-        Using our managed SSH key, connect to a remote host using SSH.
-
-        :param hostname: The hostname of the remote host
-        :param username: The username to connect with
-        :param timeout: Connection timeout in seconds (default: 10)
-        :raises: asyncio.TimeoutError if connection times out
-        :return: An AsyncSSHClient object
-        """
+        """Authenticate with the UPS key and a verified appliance host key."""
         try:
             conn = await asyncio.wait_for(
                 asyncssh_connect(
@@ -120,7 +106,7 @@ class SSHManager:
             yield conn
 
 
-async def main() -> None:
+async def setup_ssh() -> None:
     """
     Main entry point for the SSH manager.
     Generates a key if it doesn't exist and displays the public key.
@@ -144,4 +130,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(setup_ssh())

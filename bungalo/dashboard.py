@@ -10,6 +10,7 @@ from bungalo.web_server import create_app
 
 
 async def serve_dashboard(root: RootConfig, port: int) -> None:
+    """Wait for tailscale0 without opening a fallback listener."""
     if not root.self_ip or not root.dashboard_clients:
         return
 

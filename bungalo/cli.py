@@ -14,10 +14,10 @@ from bungalo.constants import DEFAULT_CONFIG_FILE
 from bungalo.dashboard import serve_dashboard
 from bungalo.io import async_to_sync
 from bungalo.media_ingest.service import run_media_ingest
-from bungalo.nut.cli import main as battery_main
+from bungalo.nut.cli import run_ups_monitor
 from bungalo.plugins.home_assistant import main as home_assistant_main
 from bungalo.plugins.jellyfin import main as jellyfin_main
-from bungalo.ssh import main as ssh_main
+from bungalo.ssh import setup_ssh
 
 
 @group()
@@ -32,7 +32,7 @@ async def run_all():
     config = get_config()
 
     tasks = [
-        battery_main(config),
+        run_ups_monitor(config),
         iphoto_main(config),
         remote_main(config),
         remote_validation_main(config),
@@ -55,7 +55,7 @@ async def run_all():
 async def auto_shutdown():
     """Launch a daemon to monitor battery status and shutdown local machines when low."""
     config = get_config()
-    await battery_main(config)
+    await run_ups_monitor(config)
 
 
 @cli.command()
@@ -78,7 +78,7 @@ async def remote_backup():
 @async_to_sync
 async def ssh_setup():
     """Generate SSH key and show instructions for UniFi Network setup."""
-    await ssh_main()
+    await setup_ssh()
 
 
 @cli.command()

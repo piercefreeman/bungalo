@@ -1,6 +1,8 @@
+import asyncio
+import socket
 from dataclasses import dataclass
 
-from wakeonlan import send_magic_packet
+from wakeonlan import BROADCAST_IP, DEFAULT_PORT, create_magic_packet
 
 from bungalo.logger import CONSOLE
 from bungalo.ssh import SSHManager
@@ -16,26 +18,35 @@ class ClientMachine:
 
 class ClientManager:
     def __init__(self, clients: list[ClientMachine]):
-        """
-        Initialize the client manager with a list of client machines to manage.
-
-        :param clients: List of ClientMachine objects representing the machines to manage
-        """
         self.clients = clients
 
-    async def shutdown_clients(self) -> None:
-        """
-        SSH into each client machine and initiate a shutdown.
-        """
-        for client in self.clients:
-            try:
-                async with SSHManager().connect(
-                    client.hostname,
-                    client.username,
-                ) as conn:
-                    await conn.run("sudo shutdown -h now", timeout=10, check=True)
-            except Exception as e:
-                CONSOLE.print(f"Failed to shutdown {client.hostname}: {str(e)}")
+    async def _run(self, client: ClientMachine, command: str) -> bool:
+        try:
+            async with SSHManager().connect(client.hostname, client.username) as conn:
+                await conn.run(command, timeout=10, check=True)
+        except Exception as exc:
+            CONSOLE.print(f"UPS command failed for {client.hostname}: {exc}")
+            return False
+        return True
+
+    async def shutdown_clients(
+        self, clients: list[ClientMachine]
+    ) -> list[ClientMachine]:
+        """Return only clients that still need a shutdown on the next low reading."""
+        results = await asyncio.gather(
+            *(self._run(client, "sudo shutdown -h now") for client in clients)
+        )
+        return [client for client, ok in zip(clients, results, strict=True) if not ok]
+
+    async def healthcheck(self) -> dict[str, bool]:
+        """Check both pinned host identity and permission to run the harmless probe."""
+        results = await asyncio.gather(
+            *(self._run(client, 'echo "Connection test"') for client in self.clients)
+        )
+        return {
+            f"{client.hostname}:{client.username}": ok
+            for client, ok in zip(self.clients, results, strict=True)
+        }
 
     async def wake_clients(self) -> None:
         """
@@ -54,34 +65,12 @@ class ClientManager:
                 continue
 
             try:
-                # Send magic packet to wake the machine
-                send_magic_packet(client.mac_address)
-            except Exception as e:
-                CONSOLE.print(f"Failed to wake {client.hostname}: {str(e)}")
-
-    async def healthcheck(self) -> dict[str, bool]:
-        """
-        Perform a health check by attempting to connect to each registered client.
-
-        :return: Dictionary mapping 'hostname:username' to connection success status
-        """
-        results: dict[str, bool] = {}
-        ssh_manager = SSHManager()
-
-        for client in self.clients:
-            key = f"{client.hostname}:{client.username}"
-            try:
-                async with ssh_manager.connect(
-                    client.hostname, client.username
-                ) as conn:
-                    # Try to execute a simple command to verify connection
-                    await conn.run('echo "Connection test"', timeout=10, check=True)
-                    results[key] = True
-                    CONSOLE.print(
-                        f"[green]SSH health check succeeded for {key}[/green]"
+                packet = create_magic_packet(client.mac_address)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.setblocking(False)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    await asyncio.get_running_loop().sock_sendto(
+                        sock, packet, (BROADCAST_IP, DEFAULT_PORT)
                     )
             except Exception as e:
-                results[key] = False
-                CONSOLE.print(f"[red]SSH health check failed for {key}: {str(e)}[/red]")
-
-        return results
+                CONSOLE.print(f"Failed to wake {client.hostname}: {str(e)}")
