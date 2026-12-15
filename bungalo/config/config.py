@@ -82,6 +82,10 @@ class PostgresBackup(BaseModel):
     container: str | None = Field(default=None, pattern=r"^[\w][\w.-]*$")
     output: NASPath
     restore_image: str = Field(pattern=r"^[\w][\w./:@-]*$")
+    restore_bootstrap_role: str | None = Field(
+        default=None, pattern=r"^[a-z_][a-z0-9_]{0,62}$"
+    )
+    restore_tmpfs_mb: int | None = Field(default=None, gt=0)
     check_sql: str = Field(min_length=1)
     interval: timedelta = Field(default=timedelta(hours=6), gt=timedelta(0))
     restore_interval: timedelta = Field(default=timedelta(days=7), gt=timedelta(0))

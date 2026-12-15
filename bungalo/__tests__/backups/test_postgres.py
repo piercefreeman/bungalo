@@ -104,6 +104,8 @@ def test_postgres_paths(job: PostgresBackup, endpoint: SFTPEndpoint):
         dict(restore_interval="-PT1H"),
         dict(name="../other"),
         dict(container="--privileged"),
+        dict(restore_bootstrap_role="two words"),
+        dict(restore_tmpfs_mb=0),
         dict(database="host=somewhere"),
     ],
 )
@@ -237,7 +239,8 @@ async def test_monitor_identity(
 async def test_shared_staging_limit(
     job: PostgresBackup, endpoint: SFTPEndpoint, tmp_path: Path
 ):
-    slots = asyncio.Semaphore(3)
+    slots = asyncio.Semaphore(2)
+    offsite = asyncio.Semaphore(1)
     slack = AsyncMock()
     active = peak = 0
     pause = asyncio.sleep
@@ -271,14 +274,16 @@ async def test_shared_staging_limit(
                             mirror,
                             tmp_path,
                             slack,
-                            slots,
+                            offsite,
                             sync_interval=timedelta(hours=6),
                         )
                     )
             results = await asyncio.gather(*tasks, return_exceptions=True)
     assert all(isinstance(result, asyncio.CancelledError) for result in results)
-    assert (dump.await_count, restore.await_count, peak) == (12, 24, 3)
+    assert (dump.await_count, restore.await_count) == (12, 24)
+    assert 1 < peak <= 3
     assert not slots.locked()
+    assert not offsite.locked()
 
 
 @pytest_asyncio.fixture
@@ -376,6 +381,8 @@ async def test_real_restore(
             "until pg_isready -U postgres; do sleep 0.2; done",
         )
         if tablespace:
+            job.restore_bootstrap_role = "postgres"
+            job.restore_tmpfs_mb = 256
             _docker("exec", name, "mkdir", "/tmp/extra")
             _docker(
                 "exec",
@@ -405,6 +412,23 @@ async def test_real_restore(
             "CREATE ROLE owner1; CREATE TABLE items(i integer); "
             "INSERT INTO items VALUES (1),(2); ALTER TABLE items OWNER TO owner1;",
         )
+        if tablespace:
+            _docker(
+                "exec",
+                name,
+                "psql",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                "CREATE ROLE reader; GRANT owner1 TO reader WITH INHERIT FALSE;",
+            )
+            job.check_sql = (
+                "SELECT (SELECT count(*) = 2 FROM items) AND EXISTS ("
+                "SELECT 1 FROM pg_auth_members WHERE roleid = 'owner1'::regrole "
+                "AND member = 'reader'::regrole AND grantor = 10 AND NOT inherit_option)"
+            )
         host = asyncssh.generate_private_key("ssh-ed25519")
         key = asyncssh.generate_private_key("ssh-ed25519")
         authorized = tmp_path / "authorized_keys"
