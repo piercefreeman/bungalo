@@ -100,6 +100,8 @@ Add one job per database. The example uses the `remote-server` SSH endpoint abov
 - The SSH user needs command access. With `container`, Bungalo runs the dump tools via `docker exec` on that host. Omit it to use the host's PostgreSQL clients. The database user needs permission to dump the entire database and read cluster globals. Configure noninteractive authentication there, for example with a private `.pgpass` file.
 - Each job writes to its own subfolder, here `Common_Drive/postgres/studio`. Keep this outside the destination of any incoming sync. At least one NAS → B2 pair must cover the folder. Limit NAS access and set `encrypt_key` on each B2 endpoint before uploading sensitive data. Keep a separate safe copy of the key.
 - Use a trusted PostgreSQL image with the source major version, extensions and locales. Choose a query that checks your application's data and returns a single PostgreSQL boolean. The example expects at least one project.
+- For membership grants issued by the source bootstrap role, set `restore_bootstrap_role` to the name returned by `SELECT rolname FROM pg_roles WHERE oid = 10`. Use a simple lowercase identifier. The drill initializes the cluster with that role, skips its one duplicate creation statement and replays its attributes and grants. The archive remains intact.
+- Set `restore_tmpfs_mb` only when there is enough spare memory for the extracted dump, restored database and WAL. The default uses disk. Offsite checks run one at a time alongside up to two dump or NAS operations.
 
 `bungalo run-all` starts a dump immediately and repeats every six hours by default. `bungalo postgres-backup` runs the dump and monitoring service alone. Keep `remote-backup` running separately in that case so the NAS files reach B2. A successful NAS dump can precede the next offsite sync by hours.
 
@@ -109,7 +111,7 @@ The dashboard shows dump status and the latest complete archive on the NAS and e
 
 On the first fresh archive after startup and weekly thereafter, Bungalo downloads from each B2 mirror and restores the globals and database into a disposable container without network access or host mounts. The worker streams the archive over a private socket for that job. The launcher selects the image, database and SQL from its own configuration. Slack reports the duration and result. A failed check retries at the next poll. Keep existing backups until a drill succeeds. To run the local integration test with Docker and rclone, use `BUNGALO_TEST_POSTGRES=1 uv run pytest bungalo/__tests__/backups/test_postgres.py`.
 
-For manual recovery, retrieve and decrypt a trusted archive with rclone. Extract it into a private folder and connect to a **fresh isolated cluster** initialized with a unique bootstrap superuser.
+For manual recovery, retrieve and decrypt a trusted archive with rclone. Extract it into a private folder and connect to a **fresh isolated cluster**. Use a unique bootstrap superuser by default. When `restore_bootstrap_role` is set, initialize the cluster with that role and remove only its duplicate `CREATE ROLE` line from a working copy of `globals.sql` before proceeding.
 
 1. Run `psql -X -v ON_ERROR_STOP=1 -d postgres -f globals.sql`.
 2. To preserve external tablespaces, prepare their directories and run `psql -X -v ON_ERROR_STOP=1 -d postgres -f tablespaces.sql`. With the original database name available, run `pg_restore --exit-on-error --create -d template1 database.dump`.

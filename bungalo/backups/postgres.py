@@ -126,11 +126,20 @@ async def backup(job: PostgresBackup, endpoint: SFTPEndpoint, config: Path) -> s
     return detail
 
 
-# A unique superuser avoids role conflicts. --create would force the source DB's tablespace.
-_RESTORE = """
+# Recreate the source bootstrap role when membership grants rely on its special privileges.
+_RESTORE = r"""
 cd "$(mktemp -d)"
 tar -xf - globals.sql database.dump || exit 10
-export PGUSER="$1" PGHOST="$PWD"
+export PGUSER="${4:-$1}" PGHOST="$PWD"
+if [ -n "$4" ]; then
+    # initdb creates this role. Replay its attributes and every grant unchanged.
+    awk -v role="$4" '
+        $0 == "CREATE ROLE " role ";" || $0 == "CREATE ROLE \"" role "\";" { found++; next }
+        { print }
+        END { if (found != 1) exit 1 }
+    ' globals.sql > roles.sql || exit 11
+    mv roles.sql globals.sql
+fi
 initdb -U "$PGUSER" -D data >/dev/null
 pg_ctl -D data -o "-k $PWD -c listen_addresses=''" -l server.log -w start >/dev/null
 psql -X -v ON_ERROR_STOP=1 -d postgres -f globals.sql >/dev/null || exit 11
@@ -208,6 +217,12 @@ async def serve_restores(job: PostgresBackup) -> None:
 
 async def _restore_archive(job: PostgresBackup, stream: BinaryIO) -> None:
     name = f"bungalo_restore_{uuid4().hex}"
+    scratch = []
+    if job.restore_tmpfs_mb:
+        scratch = [
+            "--tmpfs",
+            f"/tmp:mode=1777,nosuid,nodev,noexec,size={job.restore_tmpfs_mb}m",
+        ]
     try:
         await _run(
             "docker",
@@ -221,6 +236,7 @@ async def _restore_archive(job: PostgresBackup, stream: BinaryIO) -> None:
             "--cap-drop=ALL",
             "--pids-limit=256",
             "--security-opt=no-new-privileges",
+            *scratch,
             "--entrypoint=sh",
             job.restore_image,
             "-eu",
@@ -230,6 +246,7 @@ async def _restore_archive(job: PostgresBackup, stream: BinaryIO) -> None:
             name,
             job.database,
             job.check_sql,
+            job.restore_bootstrap_role or "",
             stdin=stream,
         )
     except (TimeoutError, asyncio.CancelledError):
@@ -375,8 +392,9 @@ async def run_postgres_backups(config: WorkerConfig) -> None:
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "rclone.conf"
         await RCloneSync(path, endpoints, [], slack).write_config()
-        # All jobs start together and share the worker's tmpfs and process limit.
-        slots = asyncio.Semaphore(3)
+        # Leave room for dumps while only one disposable database uses scratch space.
+        slots = asyncio.Semaphore(2)
+        offsite = asyncio.Semaphore(1)
         tasks = []
         for job in config.backups.postgres:
             endpoint = endpoints[job.ssh_endpoint]
@@ -391,7 +409,7 @@ async def run_postgres_backups(config: WorkerConfig) -> None:
                         folder,
                         path,
                         slack,
-                        slots,
+                        offsite,
                         sync_interval=config.backups.interval,
                     )
                 )

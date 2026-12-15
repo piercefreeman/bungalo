@@ -104,6 +104,8 @@ def test_postgres_paths(job: PostgresBackup, endpoint: SFTPEndpoint):
         dict(restore_interval="-PT1H"),
         dict(name="../other"),
         dict(container="--privileged"),
+        dict(restore_bootstrap_role="two words"),
+        dict(restore_tmpfs_mb=0),
         dict(database="host=somewhere"),
     ],
 )
@@ -237,7 +239,8 @@ async def test_monitor_identity(
 async def test_shared_staging_limit(
     job: PostgresBackup, endpoint: SFTPEndpoint, tmp_path: Path
 ):
-    slots = asyncio.Semaphore(3)
+    slots = asyncio.Semaphore(2)
+    offsite = asyncio.Semaphore(1)
     slack = AsyncMock()
     active = peak = 0
     pause = asyncio.sleep
@@ -271,14 +274,16 @@ async def test_shared_staging_limit(
                             mirror,
                             tmp_path,
                             slack,
-                            slots,
+                            offsite,
                             sync_interval=timedelta(hours=6),
                         )
                     )
             results = await asyncio.gather(*tasks, return_exceptions=True)
     assert all(isinstance(result, asyncio.CancelledError) for result in results)
-    assert (dump.await_count, restore.await_count, peak) == (12, 24, 3)
+    assert (dump.await_count, restore.await_count) == (12, 24)
+    assert 1 < peak <= 3
     assert not slots.locked()
+    assert not offsite.locked()
 
 
 @pytest_asyncio.fixture
@@ -336,7 +341,7 @@ async def test_real_restore(
     monkeypatch,
     restore_service,
 ):
-    """Exercise SSH and Docker with a local directory and encrypted rclone mirror."""
+    """Regression guard for bootstrap membership grants failing on a fresh cluster."""
     conf = tmp_path / "rclone.conf"
     conf.write_text(
         f"[nas]\ntype = alias\nremote = {tmp_path}/nas\n"
@@ -345,6 +350,10 @@ async def test_real_restore(
     )
     name = f"bungalo_test_{uuid4().hex}"
     job.container = name
+    if tablespace:
+        job.user = "user"  # pg_dumpall must quote this keyword.
+        job.restore_bootstrap_role = job.user
+        job.restore_tmpfs_mb = 256
 
     async def execute(process: asyncssh.SSHServerProcess):
         args = shlex.split(process.command or "")
@@ -365,7 +374,9 @@ async def test_real_restore(
         "--entrypoint=sh",
         job.restore_image,
         "-ec",
-        "initdb -D /tmp/data && exec postgres -D /tmp/data",
+        'initdb -U "$1" -D /tmp/data && exec postgres -D /tmp/data',
+        "source",
+        job.user,
     )
     try:
         _docker(
@@ -373,7 +384,9 @@ async def test_real_restore(
             name,
             "sh",
             "-ec",
-            "until pg_isready -U postgres; do sleep 0.2; done",
+            'until pg_isready -U "$1" -d postgres; do sleep 0.2; done',
+            "ready",
+            job.user,
         )
         if tablespace:
             _docker("exec", name, "mkdir", "/tmp/extra")
@@ -382,12 +395,14 @@ async def test_real_restore(
                 name,
                 "psql",
                 "-U",
+                job.user,
+                "-d",
                 "postgres",
                 "-c",
                 "CREATE TABLESPACE extra LOCATION '/tmp/extra'",
             )
             _docker(
-                "exec", name, "createdb", "-U", "postgres", "-D", "extra", job.database
+                "exec", name, "createdb", "-U", job.user, "-D", "extra", job.database
             )
         else:
             job.database = "postgres"
@@ -396,7 +411,7 @@ async def test_real_restore(
             name,
             "psql",
             "-U",
-            "postgres",
+            job.user,
             "-d",
             job.database,
             "-v",
@@ -405,6 +420,26 @@ async def test_real_restore(
             "CREATE ROLE owner1; CREATE TABLE items(i integer); "
             "INSERT INTO items VALUES (1),(2); ALTER TABLE items OWNER TO owner1;",
         )
+        if tablespace:
+            _docker(
+                "exec",
+                name,
+                "psql",
+                "-U",
+                job.user,
+                "-d",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                "CREATE ROLE reader; GRANT owner1 TO reader WITH INHERIT FALSE;",
+            )
+            job.check_sql = (
+                "SELECT (SELECT count(*) = 2 FROM items) AND EXISTS ("
+                "SELECT 1 FROM pg_auth_members WHERE roleid = 'owner1'::regrole "
+                "AND member = 'reader'::regrole AND grantor = 10 "
+                "AND NOT admin_option AND NOT inherit_option AND set_option)"
+            )
         host = asyncssh.generate_private_key("ssh-ed25519")
         key = asyncssh.generate_private_key("ssh-ed25519")
         authorized = tmp_path / "authorized_keys"
@@ -442,6 +477,9 @@ async def test_real_restore(
     assert current
     source = f"{folder}/{current[1]}"
     if tablespace:
+        other = job.model_copy(update={"restore_bootstrap_role": None})
+        with pytest.raises(RuntimeError, match="restoring cluster roles"):
+            await postgres.restore(other, source, conf)
         monkeypatch.setenv("BUNGALO_ROLE", Service.WORKER.value)
     await postgres.restore(job, source, conf)
     job.check_sql = "SELECT count(*) = 3 FROM items"
