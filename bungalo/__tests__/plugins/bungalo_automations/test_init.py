@@ -8,7 +8,17 @@ from bungalo.plugins import bungalo_automations as plugin
 
 
 @pytest.mark.asyncio
-async def test_invalid_door_channel_does_not_fall_back(monkeypatch):
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"slack_channel": ""},
+        {"signal_light": "lock.front_door_lock"},
+        {"signal_light": "light.all"},
+        {"signal_light": "light.lamp,light.other"},
+        {"signal_light": ["light.lamp"]},
+    ],
+)
+async def test_invalid_door_settings_never_start_the_rule(monkeypatch, options):
     monkeypatch.setitem(
         sys.modules,
         "homeassistant.helpers.aiohttp_client",
@@ -16,5 +26,5 @@ async def test_invalid_door_channel_does_not_fall_back(monkeypatch):
     )
     monkeypatch.setenv("BUNGALO_SLACK_CHANNEL", "#home")
     monkeypatch.setattr(plugin, "AsyncWebClient", Mock(side_effect=AssertionError))
-    settings = {"bot_token": "stub", "front_door": {"slack_channel": ""}}
+    settings = {"bot_token": "stub", "front_door": options}
     assert not await plugin.async_setup(None, {plugin.DOMAIN: settings})

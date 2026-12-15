@@ -59,7 +59,7 @@ from bungalo.media_ingest.state import (
     StateStore,
     hash_link,
 )
-from bungalo.slack import SlackClient, SlackMessage
+from bungalo.slack import SlackClient, SlackMessage, notice
 
 SERVICE_NAME = "media_ingest"
 BATCH_LIFETIME = timedelta(days=14)
@@ -727,7 +727,7 @@ async def _scan_loop(ingest: MediaIngest, alerts: SlackClient) -> None:
             CONSOLE.print(problem)
         # Once per distinct problem: a sleeping box shouldn't post every interval.
         if problem and problem != last_problem:
-            await alerts.create_status(problem)
+            await alerts.create_status(notice("Media ingest", "Scan issue", problem))
         last_problem = problem
 
         finished = datetime.now(timezone.utc)

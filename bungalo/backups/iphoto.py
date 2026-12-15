@@ -24,7 +24,7 @@ from bungalo.config import BungaloConfig
 from bungalo.config.endpoints import NASEndpoint
 from bungalo.constants import DEFAULT_PYICLOUD_COOKIE_PATH
 from bungalo.logger import CONSOLE, LOGGER
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 FOLDER_STRUCTURE = "{:%Y/%m/%d}"
 
@@ -82,9 +82,11 @@ class iPhotoSync:
         icloud = await self.icloud_login()
         photos = await asyncio.to_thread(lambda: icloud.photos.all)
         batches = batched(self.iter_photos(photos), self.concurrency)
-        core_status = await self.slack_client.create_status("Starting iPhoto sync...")
+        core_status = await self.slack_client.create_status(
+            notice("iCloud Photos", "Sync started")
+        )
         progress = await self.slack_client.create_status(
-            "Reading photo metadata...", parent_ts=core_status
+            notice("iCloud Photos", "Reading metadata"), parent_ts=core_status
         )
         processed = failed = 0
         last_report = monotonic()
@@ -102,13 +104,18 @@ class iPhotoSync:
             processed += len(batch)
             if monotonic() - last_report >= 30:
                 await self.slack_client.update_status(
-                    progress, f"Processed {processed} photos ({failed} failed)"
+                    progress,
+                    notice(
+                        "iCloud Photos",
+                        f"{processed:,} photos checked · {failed:,} failed",
+                    ),
                 )
                 last_report = monotonic()
         if failed:
             raise RuntimeError(f"{failed} of {processed} photos failed to sync")
         await self.slack_client.update_status(
-            progress, f"✅ Completed processing {processed} photos!"
+            progress,
+            notice("iCloud Photos", f"Sync complete · {processed:,} photos checked"),
         )
 
     def iter_photos(self, photos: PhotoAlbum) -> Iterator[PhotoContext]:
@@ -277,8 +284,12 @@ class iPhotoSync:
         )
 
         await self.slack_client.create_status(
-            "🔐 Two-factor authentication required\n\n"
-            f"Visit {task.url} to submit the verification code.",
+            notice(
+                "iCloud",
+                "Verification required",
+                "Enter the six-digit code on the dashboard.",
+                url=task.url,
+            ),
         )
 
         while True:
@@ -290,15 +301,18 @@ class iPhotoSync:
 
             if not await asyncio.to_thread(icloud.validate_2fa_code, verification_code):
                 await self.slack_client.create_status(
-                    "❌ Invalid verification code submitted via dashboard. Please try again."
+                    notice(
+                        "iCloud",
+                        "Code rejected",
+                        "Enter a new code on the dashboard.",
+                        url=task.url,
+                    )
                 )
                 await task.request_retry("Invalid verification code. Please try again.")
                 continue
 
             await task.mark_completed()
-            await self.slack_client.create_status(
-                "✅ Two-factor authentication completed successfully!"
-            )
+            await self.slack_client.create_status(notice("iCloud", "Verified"))
             return
 
 
@@ -371,7 +385,9 @@ async def main(config: BungaloConfig) -> None:
                 await iphoto_sync.sync()
         except Exception as e:
             CONSOLE.print(f"Error syncing iPhoto library: {e} {format_exc()}")
-            await slack_client.create_status(f"Error syncing iPhoto: {e}")
+            await slack_client.create_status(
+                notice("iCloud Photos", "Sync failed", str(e))
+            )
             completed_at = datetime.now(timezone.utc)
             await app_manager.update_service(
                 service_name,

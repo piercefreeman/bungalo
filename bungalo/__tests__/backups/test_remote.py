@@ -311,9 +311,9 @@ async def test_local_file_sync(tmp_path: Path) -> None:
 
     # Verify slack was updated with some log output
     mock_slack.create_status.assert_called()
-    assert any(
-        "5.000 MiB" in message[1] for message in mock_slack.update_status.call_args
-    )
+    progress = mock_slack.update_status.call_args.args[1]
+    assert progress.startswith("*Backup* · ")
+    assert "5.000 MiB transferred" in progress
 
 
 @pytest.mark.asyncio

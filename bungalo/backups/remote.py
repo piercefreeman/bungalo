@@ -14,7 +14,7 @@ from bungalo.config.endpoints import B2Endpoint, EndpointBase, NASEndpoint, SFTP
 from bungalo.config.paths import B2Path, FileLocation, FilePath, NASPath, SFTPPath
 from bungalo.constants import DEFAULT_RCLONE_CONFIG_FILE
 from bungalo.logger import CONSOLE, LOGGER
-from bungalo.slack import SlackClient, SlackMessage
+from bungalo.slack import SlackClient, SlackMessage, notice
 
 
 class RemoteBase(BaseModel):
@@ -193,18 +193,21 @@ class RCloneSync:
             try:
                 with self._pair_context(pair) as (resolved_src, resolved_dst):
                     await self._emit_status(f"Syncing {resolved_src} → {resolved_dst}")
+                    route = f"{resolved_src} to {resolved_dst}"
                     core_status = await self._alert(
-                        f"Syncing {resolved_src} → {resolved_dst}"
+                        notice("Backup", "Sync started", route)
                     )
                     update_status = await self.slack_client.create_status(
-                        "Progress Report...",
+                        notice("Backup", "Checking files"),
                         parent_ts=core_status,
                     )
                     await self._run_sync(resolved_src, resolved_dst, update_status)
-                    await self._alert(f"Synced {resolved_src} → {resolved_dst}")
+                    await self._alert(notice("Backup", "Sync complete", route))
             except Exception as exc:
                 CONSOLE.print(f"Traceback: {format_exc()}")
-                await self._alert(f"Sync {pair.src} → {pair.dst} failed: {exc}")
+                await self._alert(
+                    notice("Backup", "Sync failed", f"{pair.src} to {pair.dst}\n{exc}")
+                )
                 await self._emit_status(f"Sync failed: {exc}")
                 encountered_error = True
         await self._emit_status("All sync pairs completed")
@@ -262,8 +265,17 @@ class RCloneSync:
                     LOGGER.warning("Invalid rclone progress record on %s", name)
                     continue
                 try:
+                    if stats := status.stats:
+                        progress = (
+                            f"{stats.checks:,} checked · "
+                            f"{stats.transferred_bytes / 1024**2:,.3f} MiB transferred"
+                        )
+                        if stats.errors:
+                            progress += f" · {stats.errors:,} errors"
+                    else:
+                        progress = status.msg.strip()
                     await self.slack_client.update_status(
-                        update_status, f"[{status.time}] {status.msg}"
+                        update_status, notice("Backup", progress)
                     )
                 except Exception:
                     # Losing a notification must not leave a full pipe blocking rclone.
@@ -394,7 +406,7 @@ async def main(config: BungaloConfig) -> None:
             CONSOLE.print(f"Sync failed: {exc}")
             if rclone_sync.slack_client:
                 await rclone_sync.slack_client.create_status(
-                    f"Sync round failed: {exc}"
+                    notice("Backup", "Sync failed", str(exc))
                 )
             completed_at = datetime.now(timezone.utc)
             await app_manager.update_service(

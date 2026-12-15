@@ -8,7 +8,7 @@ from bungalo.app_manager import AppManager
 from bungalo.config import BungaloConfig
 from bungalo.config.config import HomeAssistantConfig
 from bungalo.logger import CONSOLE
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 HOME_ASSISTANT_IMAGE = (
     "ghcr.io/home-assistant/home-assistant:2026.12.2"
@@ -252,7 +252,7 @@ async def main(config: BungaloConfig) -> None:
         if config.root.self_ip
         else f"http://127.0.0.1:{ha_port}"
     )
-    await slack_client.create_status(f"Home Assistant is now running → {ha_host}")
+    await slack_client.create_status(notice("Home Assistant", "Starting", url=ha_host))
 
     # Wait for either container to exit
     done, _ = await asyncio.wait(

@@ -14,6 +14,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from bungalo.config.config import SlackConfig
 from bungalo.logger import LOGGER
+from bungalo.plugins.bungalo_automations.messages import notice as notice
 
 
 @dataclass
@@ -115,6 +116,8 @@ class SlackClient:
             resp = await self._web.chat_postMessage(
                 channel=await self._get_channel_id(),
                 text=text,
+                unfurl_links=False,
+                unfurl_media=False,
                 thread_ts=(
                     parent_ts.tid
                     if parent_ts and not parent_ts.command_errored
