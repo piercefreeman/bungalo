@@ -156,6 +156,15 @@ async def _start_matter_server(matter_data_dir: Path) -> asyncio.subprocess.Proc
         "-v",
         f"{matter_data_dir}:/data",
         MATTER_SERVER_IMAGE,
+        # Explicit arguments replace the image's storage defaults.
+        "--storage-path",
+        "/data",
+        "--paa-root-cert-dir",
+        "/data/credentials",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-address",
+        "::1",
     ]
 
     CONSOLE.print(f"Starting Matter Server container '{MATTER_CONTAINER_NAME}'")
@@ -167,8 +176,8 @@ async def main(config: BungaloConfig) -> None:
     """
     Launch the Home Assistant and Matter Server containers via Docker-in-Docker.
 
-    Both containers run on host network. The Matter Server listens on port 5580
-    and Home Assistant connects to it for Matter device support.
+    Both containers share the host network. Only local clients can reach
+    the Matter Server WebSocket on port 5580.
     """
     app_manager = AppManager.get()
     service_name = "home_assistant"
@@ -211,6 +220,8 @@ async def main(config: BungaloConfig) -> None:
         f"TZ={timezone}",
         "-v",
         f"{config_dir}:/config",
+        "-v",
+        "/run/dbus:/run/dbus:ro",
         HOME_ASSISTANT_IMAGE,
     ]
 

@@ -39,7 +39,6 @@ class TaskState:
     title: str
     prompt: str
     status: str = "pending"
-    value: Optional[str] = None
     error: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utcnow)
@@ -149,7 +148,6 @@ class AppManager:
                 raise TaskNotFoundError(task_id)
 
             state.status = "pending"
-            state.value = None
             state.error = error
             state.updated_at = utcnow()
             self._task_waiters[task_id] = new_future
@@ -161,6 +159,7 @@ class AppManager:
             if not state:
                 raise TaskNotFoundError(task_id)
             state.status = "completed"
+            self._task_waiters.pop(task_id, None)
             state.updated_at = utcnow()
             LOGGER.info("Task %s marked completed", task_id)
 
@@ -179,7 +178,6 @@ class AppManager:
                 )
 
             state.status = "submitted"
-            state.value = value
             state.error = None
             state.updated_at = utcnow()
 

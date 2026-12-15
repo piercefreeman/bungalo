@@ -17,7 +17,7 @@ SERVICE_NAME = "remote_validation"
 SAMPLE_COUNT = 25
 VALIDATION_INTERVAL = timedelta(hours=5)
 MIN_EXPECTED_AGE = timedelta(days=1)
-MAX_EXPECTED_AGE = timedelta(days=2)
+PREFERRED_AGE_LIMIT = timedelta(days=2)
 
 
 def _resolve_rclone_path(location: FileLocation) -> str | None:
@@ -118,11 +118,6 @@ def _entry_size(entry: dict[str, Any]) -> int:
     return 0
 
 
-def _is_within_expected_age(mod_time: datetime, *, now: datetime) -> bool:
-    age = now - mod_time
-    return MIN_EXPECTED_AGE <= age <= MAX_EXPECTED_AGE
-
-
 def _reservoir_insert(
     sample: list[dict[str, Any]],
     entry: dict[str, Any],
@@ -138,56 +133,12 @@ def _reservoir_insert(
         sample[index] = entry
 
 
-def _collect_recent_from_local_path(
-    root: Path, *, now: datetime
-) -> list[dict[str, Any]]:
-    if not root.exists():
-        LOGGER.warning("Local validation root does not exist: %s", root)
-        return []
-
-    sample: list[dict[str, Any]] = []
-    matches = 0
-
-    try:
-        paths = root.rglob("*")
-    except OSError as exc:
-        LOGGER.error("Failed to scan local path %s: %s", root, exc)
-        return []
-
-    for candidate in paths:
-        try:
-            if not candidate.is_file():
-                continue
-            stat = candidate.stat()
-        except OSError as exc:
-            LOGGER.debug("Skipping unreadable path %s: %s", candidate, exc)
-            continue
-
-        if stat.st_size <= 0:
-            continue
-
-        mod_time = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-        if not _is_within_expected_age(mod_time, now=now):
-            continue
-
-        matches += 1
-        entry = {
-            "Path": candidate.relative_to(root).as_posix(),
-            "Name": candidate.name,
-            "Size": stat.st_size,
-            "ModTime": mod_time.isoformat(),
-            "LocalFullPath": str(candidate),
-        }
-        _reservoir_insert(sample, entry, SAMPLE_COUNT, matches)
-
-    return sample
-
-
-def _collect_recent_from_entries(
+def _sample_files(
     entries: list[dict[str, Any]], *, now: datetime
 ) -> list[dict[str, Any]]:
     sample: list[dict[str, Any]] = []
     matches = 0
+    recent = False
 
     for entry in entries:
         size = _entry_size(entry)
@@ -195,7 +146,16 @@ def _collect_recent_from_entries(
             continue
 
         mod_time = _parse_rclone_time(entry.get("ModTime"))
-        if mod_time is None or not _is_within_expected_age(mod_time, now=now):
+        if mod_time is None or now - mod_time < MIN_EXPECTED_AGE:
+            continue
+
+        # Prefer the last completed day, falling back to older files on quiet shares.
+        if now - mod_time <= PREFERRED_AGE_LIMIT:
+            if not recent:
+                sample.clear()
+                matches = 0
+                recent = True
+        elif recent:
             continue
 
         matches += 1
@@ -204,30 +164,29 @@ def _collect_recent_from_entries(
     return sample
 
 
-async def _collect_recent_local_files(
+async def _sample_source_files(
     location: FileLocation, *, config_path: Path, now: datetime
 ) -> list[dict[str, Any]]:
-    match location:
-        case FilePath():
-            return _collect_recent_from_local_path(Path(location.full_path), now=now)
-        case NASPath() | B2Path() | SFTPPath():
-            remote_path = _resolve_rclone_path(location)
-            if remote_path is None:
-                return []
+    source = (
+        location.full_path
+        if isinstance(location, FilePath)
+        else _resolve_rclone_path(location)
+    )
+    if source is None:
+        raise ValueError("Unsupported backup source")
 
-            entries = await _list_remote_files(
-                remote_path,
-                config_path,
-                extra_args=[
-                    "--min-age",
-                    _format_timedelta_for_rclone(MIN_EXPECTED_AGE),
-                    "--max-age",
-                    _format_timedelta_for_rclone(MAX_EXPECTED_AGE),
-                ],
-            )
-            return _collect_recent_from_entries(entries, now=now)
-        case _:
-            return []
+    entries = await _list_remote_files(
+        source,
+        config_path,
+        extra_args=[
+            "--min-age",
+            _format_timedelta_for_rclone(MIN_EXPECTED_AGE),
+            "--min-size",
+            "1B",
+            "--no-mimetype",
+        ],
+    )
+    return _sample_files(entries, now=now)
 
 
 async def _validate_remote_file(object_path: str, config_path: Path) -> int:
@@ -263,12 +222,10 @@ async def _validate_pair(
         return 0, []
 
     now = datetime.now(timezone.utc)
-    selected = await _collect_recent_local_files(
-        pair.src, config_path=config_path, now=now
-    )
+    selected = await _sample_source_files(pair.src, config_path=config_path, now=now)
     if not selected:
         return 0, [
-            f"{label}: no local files between {MIN_EXPECTED_AGE} and {MAX_EXPECTED_AGE} old were found"
+            f"{label}: no non-empty source files at least {MIN_EXPECTED_AGE} old were found"
         ]
 
     errors: list[str] = []

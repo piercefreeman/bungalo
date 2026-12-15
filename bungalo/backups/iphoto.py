@@ -31,6 +31,16 @@ from bungalo.slack import SlackClient
 FOLDER_STRUCTURE = "{:%Y/%m/%d}"
 
 
+class _PhotoService(PyiCloudService):
+    def _get_auth_headers(
+        self, overrides: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        # Apple rejects sign-in without the frame ID (icloudpd PR #1559).
+        headers = super()._get_auth_headers(overrides)
+        headers["X-Apple-Frame-Id"] = self.client_id
+        return headers
+
+
 @dataclass
 class PhotoContext:
     photo: PhotoAsset
@@ -327,7 +337,7 @@ class iPhotoSync:
         """
         LOGGER.debug("Authenticating...")
 
-        icloud = PyiCloudService(
+        icloud = _PhotoService(
             filename_cleaner=clean_filename,
             lp_filename_generator=identity,
             domain="com",

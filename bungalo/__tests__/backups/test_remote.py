@@ -132,6 +132,7 @@ async def test_write_config_creates_expected_format(
 async def test_sftp_sync_uses_only_configured_pairs_in_order(
     rclone: RCloneSync, patched_run: tuple[MagicMock, MagicMock], include_b2: bool
 ) -> None:
+    """Regression guard for pair order and rclone's mutually exclusive log formats."""
     nas_to_b2 = rclone.pairs[0]
     rclone.pairs = [
         SyncPair.model_validate(
@@ -155,6 +156,9 @@ async def test_sftp_sync_uses_only_configured_pairs_in_order(
         expected_paths.append(("mynas1:drive/folder", "myb2:bucket/folder"))
     assert [command[4:6] for command in commands] == expected_paths
     assert all(command[:2] == ("rclone", "sync") for command in commands)
+    assert all(
+        "--use-json-log" in cmd and "--log-format" not in cmd for cmd in commands
+    )
 
 
 def _get_section_config(lines: list[str], section_name: str) -> dict[str, str]:

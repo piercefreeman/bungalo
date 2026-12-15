@@ -24,4 +24,5 @@ docker run -d \
      -v ~/.bungalo:/root/.bungalo \
      -v ~/.bungalo/docker:/var/lib/docker \
      -v /dev/bus/usb:/dev/bus/usb \
+     -v /run/dbus:/run/dbus:ro \
      ghcr.io/piercefreeman/bungalo:latest

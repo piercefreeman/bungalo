@@ -49,6 +49,8 @@ Backups made to remote locations are encrypted via rclone's crypt provider:
   encrypt_key = "custom_encryption_key"
 ```
 
+Every five hours Bungalo samples up to 25 non-empty source files per backup. It prefers files modified 24–48 hours ago and falls back to older files on quiet shares. Each sample must yield a decrypted byte from the destination. An empty sample, failed listing, or unreadable object still raises an alert. This spot check does not verify full file contents.
+
 #### Remote server → NAS
 
 Remote servers can be pulled into a NAS folder through [rclone's SFTP backend](https://rclone.org/sftp/), using SSH key authentication. This runs through the existing `bungalo remote-backup` service (also included in `run-all`), with the same interval, dashboard status, and Slack notifications.
@@ -198,7 +200,9 @@ Enable Home Assistant by setting `enabled = true` in your config:
   enabled = true
 ```
 
-Bungalo launches two containers via Docker-in-Docker: the Home Assistant core container and a [Matter Server](https://github.com/matter-js/python-matter-server) sidecar for Matter device support. Both run on host network.
+Bungalo launches Home Assistant Core and [Matter Server](https://github.com/matter-js/python-matter-server) with host networking. Matter Server accepts connections only over IPv4 and IPv6 loopback. Set Home Assistant's Matter URL to `ws://localhost:5580/ws`.
+
+Bluetooth requires BlueZ on the host and a read-only bind mount of `/run/dbus` into both containers in the path from the host to Home Assistant. Recreate older Bungalo containers with the mount below when upgrading.
 
 Each Bungalo release pins both images so restarts keep the same versions. To upgrade either image, update its version tag and multi-platform digest in [home_assistant.py](bungalo/plugins/home_assistant.py), then release and deploy Bungalo. Back up both `~/.bungalo/home_assistant/config/` and `~/.bungalo/home_assistant/matter/` before deploying to preserve the configuration and Matter pairings.
 
@@ -252,6 +256,7 @@ make test -- -k test_fully_parameterized_config
      -v ~/.bungalo:/root/.bungalo \
      -v ~/.bungalo/docker:/var/lib/docker \
      -v /dev/bus/usb:/dev/bus/usb \
+     -v /run/dbus:/run/dbus:ro \
      --cap-add=SYS_ADMIN \
      --device /dev/fuse \
      bungalo
@@ -264,6 +269,7 @@ make test -- -k test_fully_parameterized_config
    - `-v ~/.bungalo:/root/.bungalo`: Mounts your config directory
    - `-v ~/.bungalo/docker:/var/lib/docker`: Persists the inner Docker daemon's layer cache so container images (Jellyfin, Home Assistant) survive restarts
    - `-v /dev/bus/usb:/dev/bus/usb`: Mounts USB devices
+   - `-v /run/dbus:/run/dbus:ro` lets Home Assistant communicate with BlueZ via the host system bus.
    - `--cap-add=SYS_ADMIN` and `--device /dev/fuse`: Required for FUSE mounts (NAS shares)
 
 4. Sometimes you'll need to diagnose USB permissions from within Docker. Run with an interactive session:
@@ -276,6 +282,7 @@ make test -- -k test_fully_parameterized_config
         -v ~/.bungalo:/root/.bungalo \
         -v ~/.bungalo/docker:/var/lib/docker \
         -v /dev/bus/usb:/dev/bus/usb \
+        -v /run/dbus:/run/dbus:ro \
         --cap-add=SYS_ADMIN \
         --device /dev/fuse \
         -it bungalo /bin/bash

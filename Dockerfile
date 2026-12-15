@@ -8,8 +8,10 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build && rm -rf .next/cache
 
 # Install uv
+FROM rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 AS rclone
 FROM ubuntu:24.04
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
@@ -17,7 +19,6 @@ RUN apt-get update && apt-get install -y \
     openssh-client \
     usbutils \
     git \
-    rclone \
     procps \
     docker.io \
     iptables \

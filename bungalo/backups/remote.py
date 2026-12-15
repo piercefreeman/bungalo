@@ -245,8 +245,6 @@ class RCloneSync:
             "--stats",
             f"{self.progress_interval}s",  # emits one stats line every X seconds
             "--use-json-log",
-            "--log-format",
-            "time,level,msg",
             "--stats-log-level",
             "NOTICE",
             *self.custom_rclone_args,
