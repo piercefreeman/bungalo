@@ -23,8 +23,11 @@ from time import monotonic
 from typing import AsyncContextManager
 
 from bungalo.app_manager import AppManager
-from bungalo.config import BungaloConfig
-from bungalo.config.config import MediaIngestConfig, MediaIngestTranscodeConfig
+from bungalo.config.config import (
+    MediaIngestConfig,
+    MediaIngestTranscodeConfig,
+    WorkerConfig,
+)
 from bungalo.constants import DEFAULT_MEDIA_INGEST_STATE_FILE
 from bungalo.logger import CONSOLE, LOGGER
 from bungalo.media_ingest.box import (
@@ -741,7 +744,7 @@ async def _scan_loop(ingest: MediaIngest, alerts: SlackClient) -> None:
         await asyncio.sleep(interval.total_seconds())
 
 
-async def run_media_ingest(config: BungaloConfig) -> None:
+async def run_media_ingest(config: WorkerConfig) -> None:
     """Watch the configured box and act on Slack comments until cancelled."""
     settings = config.media_ingest
     if settings is None:

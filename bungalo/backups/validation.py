@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, StrictInt, TypeAdapter, ValidationError
 
 from bungalo.app_manager import AppManager
 from bungalo.backups.remote import RCloneSync, validate_endpoints
-from bungalo.config.config import BungaloConfig, SyncPair
+from bungalo.config.config import SyncPair, WorkerConfig
 from bungalo.config.paths import B2Path, FileLocation, FilePath, NASPath, SFTPPath
 from bungalo.constants import DEFAULT_RCLONE_CONFIG_FILE
 from bungalo.logger import CONSOLE, LOGGER
@@ -170,7 +170,7 @@ async def _validate_pair(
     return len(selected), [error for error in results if error is not None]
 
 
-async def main(config: BungaloConfig) -> None:
+async def run_validation(config: WorkerConfig) -> None:
     endpoints_by_nickname = validate_endpoints(config.endpoints.get_all())
     sync_pairs = [SyncPair.model_validate(raw_pair) for raw_pair in config.backups.sync]
 
@@ -270,4 +270,4 @@ async def main(config: BungaloConfig) -> None:
         await asyncio.sleep(interval_seconds)
 
 
-__all__ = ["main"]
+__all__ = ["run_validation"]

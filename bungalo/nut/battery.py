@@ -111,6 +111,7 @@ class UPSMonitor:
 
                 if not status:
                     LOGGER.warning("No status data available to poll")
+                    await asyncio.sleep(interval_seconds)
                     continue
 
                 # Only yield differences in the charge state or the charge level

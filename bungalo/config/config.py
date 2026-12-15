@@ -1,5 +1,6 @@
 import re
 from datetime import timedelta
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Sequence
 from urllib.parse import urlsplit
@@ -19,6 +20,17 @@ class RootConfig(BaseSettings):
     """
 
     self_ip: str | None = None
+    dashboard_clients: list[IPv4Address] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_dashboard(self):
+        if self.dashboard_clients:
+            tailnet = IPv4Network("100.64.0.0/10")
+            if not self.self_ip or IPv4Address(self.self_ip) not in tailnet:
+                raise ValueError("Dashboard requires a Tailscale IPv4 self_ip")
+            if any(ip not in tailnet for ip in self.dashboard_clients):
+                raise ValueError("Dashboard clients must be Tailscale IPv4 addresses")
+        return self
 
 
 class ManagedHardware(BaseSettings):
@@ -28,6 +40,7 @@ class ManagedHardware(BaseSettings):
 
 
 class NutConfig(BaseSettings):
+    external: bool = False
     slack_channel: SlackChannel | None = None
     shutdown_threshold: int = 20  # Shutdown when battery below 20%
     startup_threshold: int = 50  # Start back up when battery above 50%
@@ -250,30 +263,20 @@ class SlackConfig(BaseSettings):
     channel: SlackChannel
 
 
-class BungaloConfig(BaseSettings):
-    # General ungrouped configuration
-    root: RootConfig = RootConfig()
+class PowerConfig(BaseModel):
+    managed_hardware: list[ManagedHardware]
 
-    # Notifications
+
+class UpsConfig(BaseSettings):
     slack: SlackConfig
-
-    # Power management
     nut: NutConfig = Field(default_factory=NutConfig)
 
-    # Backups
-    iphoto: iPhotoBackupConfig | None = None
+
+class WorkerConfig(BaseSettings):
+    slack: SlackConfig
     backups: RemoteBackupConfig
-
-    # Storage locations
+    iphoto: iPhotoBackupConfig | None = None
     endpoints: EndpointConfig = Field(default_factory=EndpointConfig)
-
-    # Media servers (e.g., Jellyfin)
-    media_server: MediaServerConfig | None = None
-
-    # Home automation
-    home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
-
-    # Footage on a remote Mac, offered for upload through Slack
     media_ingest: MediaIngestConfig | None = None
 
     @model_validator(mode="after")
@@ -344,3 +347,9 @@ class BungaloConfig(BaseSettings):
                 )
 
         return self
+
+
+class BungaloConfig(WorkerConfig, UpsConfig):
+    root: RootConfig = RootConfig()
+    media_server: MediaServerConfig | None = None
+    home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)

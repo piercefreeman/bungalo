@@ -1,3 +1,24 @@
+import os
+from enum import StrEnum
+
+
+class Service(StrEnum):
+    WEB = "web"
+    WORKER = "worker"
+    UPS = "ups"
+    POWER = "power"
+    JELLYFIN = "jellyfin"
+    HOME_ASSISTANT = "home-assistant"
+    MATTER_SERVER = "matter-server"
+
+    @property
+    def container_name(self) -> str:
+        return f"bungalo-{self.value}"
+
+
+JELLYFIN_PORT = 8096
+MATTER_PORT = 5580
+
 # Port hosting our local watch server
 NUT_SERVER_PORT = 3493
 
@@ -15,3 +36,7 @@ DEFAULT_MEDIA_INGEST_STATE_FILE = "~/.bungalo/media_ingest/state.json"
 
 # Default pyicloud cookie path
 DEFAULT_PYICLOUD_COOKIE_PATH = "~/.bungalo/pyicloud"
+
+if os.environ.get("BUNGALO_ROLE") == Service.WORKER:
+    DEFAULT_MEDIA_INGEST_STATE_FILE = "/state/media_ingest/state.json"
+    DEFAULT_PYICLOUD_COOKIE_PATH = "/state/pyicloud"

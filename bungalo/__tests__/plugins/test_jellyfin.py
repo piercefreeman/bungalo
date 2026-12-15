@@ -92,7 +92,7 @@ async def test_jellyfin_plugin_mounts_and_runs(
 
     config = BungaloConfig.model_validate(config_dict)
 
-    await jellyfin.main(config)
+    await jellyfin.run_jellyfin(config)
 
     # Docker readiness check, pull, cleanup, and run commands should be executed
     assert len(commands) == 4
@@ -101,6 +101,8 @@ async def test_jellyfin_plugin_mounts_and_runs(
     assert jellyfin.JELLYFIN_IMAGE in commands[1]
     run_cmd = commands[-1]
     assert run_cmd[0:2] == ("docker", "run")
+    assert "@sha256:" in jellyfin.JELLYFIN_IMAGE
+    assert "--privileged" not in run_cmd
     assert jellyfin.JELLYFIN_IMAGE in run_cmd
     assert "-e" in run_cmd and "TZ=UTC" in run_cmd
 

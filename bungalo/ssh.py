@@ -32,12 +32,6 @@ class SSHManager:
     """
 
     def __init__(self, key_path: str = DEFAULT_SSH_KEY_PATH):
-        """
-        Initialize the SSH key manager.
-
-        :param key_path: Path to the SSH private key file
-        """
-        # Expand the path to handle ~
         self.key_path = os.path.expanduser(key_path)
         self.pub_key_path = f"{self.key_path}.pub"
 
@@ -104,24 +98,15 @@ class SSHManager:
 
     @asynccontextmanager
     async def connect(self, hostname: str, username: str, timeout: float = 10):
-        """
-        Using our managed SSH key, connect to a remote host using SSH.
-        Note: This connection skips host key verification for convenience.
-        Use with caution as this reduces security.
-
-        :param hostname: The hostname of the remote host
-        :param username: The username to connect with
-        :param timeout: Connection timeout in seconds (default: 10)
-        :raises: asyncio.TimeoutError if connection times out
-        :return: An AsyncSSHClient object
-        """
+        """Authenticate with the UPS key and a verified appliance host key."""
         try:
             conn = await asyncio.wait_for(
                 asyncssh_connect(
                     hostname,
                     username=username,
                     client_keys=[self.key_path],
-                    known_hosts=None,  # Disable host key checking
+                    known_hosts=os.path.expanduser("~/.bungalo/ssh/ups-known_hosts"),
+                    agent_path=None,
                 ),
                 timeout=timeout,
             )
@@ -135,7 +120,7 @@ class SSHManager:
             yield conn
 
 
-async def main() -> None:
+async def setup_ssh() -> None:
     """
     Main entry point for the SSH manager.
     Generates a key if it doesn't exist and displays the public key.
@@ -152,20 +137,11 @@ async def main() -> None:
         CONSOLE.print("[green]Your SSH public key:[/green]")
         CONSOLE.print(public_key)
 
-        # Display UniFi Network instructions
-        CONSOLE.print("\n[yellow]To add this key to UniFi Network:[/yellow]")
-        CONSOLE.print("1. Assign your device a known ssh password")
-        CONSOLE.print(
-            "2.a Navigate to Settings > Control Panel > Console > SSH Keys to set the root ssh password"
-        )
-        CONSOLE.print(
-            "2.b Navigate to Settings > Control Panel > Controls > About This Console to get the local IP"
-        )
-        CONSOLE.print("3. Copy over the public key to the ~/.ssh/authorized_keys file")
-        CONSOLE.print("3a. ssh-copy-id -i ~/.bungalo/id_rsa.pub root@<local-ip>")
+        CONSOLE.print("Restrict this key to the UPS commands in docs/ups.md.")
+        CONSOLE.print("Pin each verified server key in ~/.bungalo/ssh/ups-known_hosts.")
     else:
         CONSOLE.print("[red]Failed to read SSH public key[/red]")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(setup_ssh())

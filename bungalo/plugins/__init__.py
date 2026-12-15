@@ -1,1 +1,1 @@
-"""Plugin entrypoints for media server integrations."""
+"""Trusted plugin definitions for the Bungalo launcher."""

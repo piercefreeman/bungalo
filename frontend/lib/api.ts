@@ -85,25 +85,8 @@ export interface AppState {
   port_status?: Record<string, boolean>;
 }
 
-function resolveApiBase(): string {
-  const configured = process.env.NEXT_PUBLIC_API_BASE?.replace(/\/$/, "");
-  if (configured) {
-    return configured;
-  }
-
-  if (typeof window !== "undefined") {
-    const { protocol, hostname } = window.location;
-    const host = hostname.includes(":") ? `[${hostname}]` : hostname;
-    return `${protocol}//${host}:5006`;
-  }
-
-  return "http://127.0.0.1:5006";
-}
-
-const API_BASE = resolveApiBase();
-
 export async function loadState(): Promise<AppState> {
-  const res = await fetch(`${API_BASE}/api/state`, { cache: "no-store" });
+  const res = await fetch("/api/state", { cache: "no-store" });
   if (!res.ok) {
     throw new Error("Failed to load application state");
   }
@@ -111,7 +94,7 @@ export async function loadState(): Promise<AppState> {
 }
 
 export async function loadTask(taskId: string): Promise<TaskState> {
-  const res = await fetch(`${API_BASE}/api/tasks/${taskId}`, { cache: "no-store" });
+  const res = await fetch(`/api/tasks/${taskId}`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error("Task not found");
   }
@@ -119,7 +102,7 @@ export async function loadTask(taskId: string): Promise<TaskState> {
 }
 
 export async function submitTask(taskId: string, value: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/tasks/${taskId}`, {
+  const res = await fetch(`/api/tasks/${taskId}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ value }),
