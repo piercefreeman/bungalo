@@ -202,8 +202,11 @@ class iPhotoSync:
                 photo_payload.created_date,
             )
 
-            # Copy the file directly
-            copyfile(download_path, photo_payload.output_path)
+            # A partial NAS copy must not look like a completed photo on retry.
+            with TemporaryDirectory(dir=photo_payload.output_path.parent) as staging:
+                staged = Path(staging) / "content"
+                copyfile(download_path, staged)
+                staged.replace(photo_payload.output_path)
 
     def inject_exif(
         self,

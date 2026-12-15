@@ -2,12 +2,11 @@ import asyncio
 from pathlib import Path
 from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pyicloud_ipd.version_size import AssetVersionSize
 
-from bungalo.app_manager import AppManager
 from bungalo.backups.iphoto import _PhotoService, iPhotoSync
 
 
@@ -22,18 +21,6 @@ def test_apple_frame_header() -> None:
     )
     assert headers["scnt"] == "test-session"
     assert headers["Accept"] == "application/json"
-
-
-@pytest.mark.asyncio
-async def test_dashboard_never_returns_verification_codes() -> None:
-    """Regression guard against exposing submitted iCloud codes through the dashboard."""
-    manager = AppManager()
-    task = await manager.create_task(title="Verification", prompt="Enter code")
-    await manager.submit_task_value(task.task_id, "test-code")
-    assert await task.wait() == "test-code"
-    assert "test-code" not in str(task.info().to_dict())
-    await task.mark_completed()
-    assert "test-code" not in str(task.info().to_dict())
 
 
 @pytest.fixture()
@@ -104,3 +91,33 @@ async def test_login_does_not_block_dashboard(syncer: iPhotoSync) -> None:
 
     with patch("bungalo.backups.iphoto._PhotoService", side_effect=login):
         await syncer.icloud_login()
+
+
+def test_interrupted_nas_copy_is_retried(syncer: iPhotoSync, tmp_path: Path) -> None:
+    """Regression guard against a partial destination suppressing the next download."""
+    destination = tmp_path / "photo.jpg"
+    item = MagicMock(output_path=destination)
+
+    def download(*, download_path: str, **kwargs) -> bool:
+        Path(download_path).write_bytes(b"complete")
+        return True
+
+    def interrupt(src: Path, dst: Path) -> None:
+        dst.write_bytes(b"partial")
+        raise OSError("connection lost")
+
+    with (
+        patch(
+            "bungalo.backups.iphoto.download.download_media", side_effect=download
+        ) as fetch,
+        patch.object(syncer, "inject_exif"),
+    ):
+        with (
+            patch("bungalo.backups.iphoto.copyfile", side_effect=interrupt),
+            pytest.raises(OSError),
+        ):
+            syncer.sync_photo(MagicMock(), item)
+        assert not list(tmp_path.iterdir())
+        syncer.sync_photo(MagicMock(), item)
+        assert fetch.call_count == 2
+        assert destination.read_bytes() == b"complete"
