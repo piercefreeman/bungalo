@@ -700,7 +700,7 @@ async def _comment_loop(ingest: MediaIngest, interval: float) -> None:
         await asyncio.sleep(interval)
 
 
-async def _scan_loop(ingest: MediaIngest) -> None:
+async def _scan_loop(ingest: MediaIngest, alerts: SlackClient) -> None:
     app_manager = AppManager.get()
     interval = ingest.settings.interval
     last_problem: str | None = None
@@ -727,7 +727,7 @@ async def _scan_loop(ingest: MediaIngest) -> None:
             CONSOLE.print(problem)
         # Once per distinct problem: a sleeping box shouldn't post every interval.
         if problem and problem != last_problem:
-            await ingest.slack.create_status(problem)
+            await alerts.create_status(problem)
         last_problem = problem
 
         finished = datetime.now(timezone.utc)
@@ -752,15 +752,13 @@ async def run_media_ingest(config: BungaloConfig) -> None:
     )
     ingest = MediaIngest(
         settings=settings,
-        slack=SlackClient(
-            app_token=config.slack.app_token,
-            bot_token=config.slack.bot_token,
-            channel_id=config.slack.channel,
-        ),
+        slack=SlackClient.from_config(config.slack),
         store=StateStore(Path(DEFAULT_MEDIA_INGEST_STATE_FILE).expanduser()),
         connect=lambda: connect_box(endpoint),
     )
     await asyncio.gather(
-        _scan_loop(ingest),
+        _scan_loop(
+            ingest, SlackClient.from_config(config.slack, settings.slack_channel)
+        ),
         _comment_loop(ingest, settings.reply_interval.total_seconds()),
     )

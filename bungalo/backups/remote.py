@@ -349,10 +349,8 @@ async def main(config: BungaloConfig) -> None:
         config_path=Path(DEFAULT_RCLONE_CONFIG_FILE).expanduser(),
         endpoints=endpoints_by_nickname,
         pairs=sync_pairs,
-        slack_client=SlackClient(
-            app_token=config.slack.app_token,
-            bot_token=config.slack.bot_token,
-            channel_id=config.slack.channel,
+        slack_client=SlackClient.from_config(
+            config.slack, config.backups.slack_channel
         ),
         status_callback=update_detail,
     )

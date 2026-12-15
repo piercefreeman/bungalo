@@ -2,6 +2,12 @@
 # Optional: advertise a specific IP (e.g. Tailscale) for dashboard links
 self_ip = "100.64.0.10"
 
+[slack]
+  app_token = ""
+  bot_token = ""
+  channel = "#home"
+  # Each service can override this with slack_channel. Invite the bot there first.
+
 [nut]
   shutdown_threshold = 20  # Shutdown clients when battery below 20%
   startup_threshold = 50   # Start clients when battery above 50%
@@ -43,14 +49,18 @@ self_ip = "100.64.0.10"
 #   src = "sftp:remote-server:///srv/data"
 #   dst = "nas:unifi-nas://Common_Drive/remote-server"
 
+[backups]
+  slack_channel = "#backups"  # Sync and validation
+
 [[backups.sync]]
   src = "nas:unifi-nas://Common_Drive"
   dst = "b2:b2-us://bungalo-nas-us/common_drive"
 
 [iphoto]
+  slack_channel = "#backups"
   username = "your_username"
   password = "your_password"
-  output_directory = "iphoto"
+  output = "nas:unifi-nas://Common_Drive/iphoto"
 
 [media_server]
   plugin = "jellyfin"
@@ -66,12 +76,16 @@ self_ip = "100.64.0.10"
   path = "nas:unifi-nas://Media/TV"
 
 [home_assistant]
+  # slack_channel = "#home"
   enabled = true
   # port = 8123  # default Home Assistant port
+  # Mount the Python rules after configuring bungalo_automations in Home Assistant.
+  # python_automations = true
 
 # Optional: offer new videos on a Mac's /Volumes for upload to Studio via Slack.
 # ssh_endpoint names an [[endpoints.sftp]] entry for that Mac.
 # [media_ingest]
+#   slack_channel = "#alerts"  # Scan problems only. Keep interactive threads in the main channel.
 #   ssh_endpoint = "edit-mac"
 #   studio_url = "https://studio.example.com"
 #   volumes = ["CARD", "EOS_DIGITAL"]  # volume names to scan

@@ -5,9 +5,11 @@ from unittest.mock import patch
 import pytest
 import yaml
 
+from bungalo.config.config import HomeAssistantConfig
 from bungalo.plugins.home_assistant import (
     HOME_ASSISTANT_IMAGE,
     MATTER_SERVER_IMAGE,
+    _home_assistant_command,
     _start_matter_server,
 )
 
@@ -54,3 +56,17 @@ def test_sunrise_respects_manual_light_state() -> None:
         **light_off,
         "state": "on",
     }
+
+
+def test_automations_are_opt_in_and_read_only(tmp_path: Path) -> None:
+    command = _home_assistant_command(tmp_path, HomeAssistantConfig(), "#home")
+    assert not any("bungalo_automations" in arg or "SLACK" in arg for arg in command)
+    enabled = HomeAssistantConfig(python_automations=True)
+    command = _home_assistant_command(tmp_path, enabled, "#home")
+    assert command[-1] == HOME_ASSISTANT_IMAGE
+    assert "BUNGALO_SLACK_CHANNEL=#home" in command
+    mount = next(arg for arg in command if ":/config/custom_components/" in arg)
+    source, destination, mode = mount.split(":")
+    assert destination == "/config/custom_components/bungalo_automations"
+    assert mode == "ro"
+    assert (Path(source) / "manifest.json").is_file()

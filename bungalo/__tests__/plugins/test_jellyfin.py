@@ -41,13 +41,9 @@ async def test_jellyfin_plugin_mounts_and_runs(
 
     slack_messages: list[str] = []
 
-    class DummySlackClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def create_status(self, text: str, parent_ts=None):
-            slack_messages.append(text)
-            return None
+    async def capture_status(client, text: str, parent_ts=None):
+        assert client.channel_id == "#media"
+        slack_messages.append(text)
 
     monkeypatch.setenv("BUNGALO_JELLYFIN_ROOT", str(tmp_path / "jellyfin"))
     monkeypatch.delenv("TZ", raising=False)
@@ -55,7 +51,7 @@ async def test_jellyfin_plugin_mounts_and_runs(
         jellyfin.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
     )
     monkeypatch.setattr(jellyfin, "mount_smb", fake_mount_smb)
-    monkeypatch.setattr(jellyfin, "SlackClient", DummySlackClient)
+    monkeypatch.setattr(jellyfin.SlackClient, "create_status", capture_status)
 
     config_dict = {
         "root": {"self_ip": "tailscale.jellyfin"},
@@ -78,6 +74,7 @@ async def test_jellyfin_plugin_mounts_and_runs(
         },
         "media_server": {
             "plugin": "jellyfin",
+            "slack_channel": "#media",
             "transcode": "nas:jellyfin-nas://share_transcode/Transcode",
             "mounts": [
                 {

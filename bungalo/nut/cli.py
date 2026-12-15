@@ -23,11 +23,7 @@ async def main(config: BungaloConfig):
             for client in config.nut.managed_hardware
         ]
     )
-    slack_client = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
+    slack_client = SlackClient.from_config(config.slack, config.nut.slack_channel)
     app_manager = AppManager.get()
     service_name = "nut_monitor"
 

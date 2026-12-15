@@ -94,7 +94,27 @@ self_ip = "100.68.0.12"
 
 ### Slack Integration
 
-We still ping Slack after successful syncs and outages, but interactive prompts (like iCloud 2FA) now flow through the Bungalo dashboard. When a task needs input we post a deep link back to the dashboard instead of collecting replies in-channel. The `slack_manifest.json` captures the current configuration of our private Slack app.
+Invite the Bungalo bot to each destination channel. In `~/.bungalo/config.toml`, keep the shared credentials and default `channel` in `[slack]`. Set `slack_channel` inside any service that needs its own destination. Use a quoted public channel name or a Slack conversation ID.
+
+```toml
+[slack]
+channel = "#home"
+# Keep your existing app_token and bot_token here.
+
+[backups]
+slack_channel = "#backups"  # Sync progress, results and validation failures
+
+[iphoto]
+slack_channel = "#backups"  # Photo sync and dashboard links for verification
+
+[home_assistant]
+enabled = true
+slack_channel = "#home"
+```
+
+`[nut]` and `[media_server]` support the same setting. In `[media_ingest]` it routes scan warnings and failures. Contact sheets, replies and commands stay in the default channel so changing where warnings go does not change who can control uploads or deletions.
+
+Omitting `slack_channel` uses the default channel. If delivery fails, Bungalo logs the error and keeps the message out of other channels. Enter verification codes on the Bungalo dashboard. The app permissions are in [slack_manifest.json](slack_manifest.json).
 
 ### Dashboard
 
@@ -210,7 +230,24 @@ On first launch, Bungalo seeds a set of starter configuration files into `~/.bun
 
 The bundled automations reference a placeholder `light.bedroom` entity. You'll need to update them to match your actual devices, either by editing the YAML files directly in `~/.bungalo/home_assistant/config/` or through the Home Assistant UI under **Settings → Automations & Scenes**. The same applies for any new integrations (Hue, Zigbee, etc.) — configure those through the HA UI at **Settings → Devices & Services**.
 
-A standalone command is also available:
+#### Python automations
+
+The [front-door rule](bungalo/plugins/bungalo_automations/front_door.py) posts once when `lock.front_door_lock` has continuously reported `unlocked` for five minutes. A different state, including `unavailable`, cancels the timer. Battery updates leave it running. The rule never operates the lock. After a restart, timing starts from the state Home Assistant can observe.
+
+1. Set `python_automations = true` in `[home_assistant]` in Bungalo's TOML. This mounts the bundled component read-only at `/config/custom_components/bungalo_automations`.
+2. In Home Assistant's `secrets.yaml`, set `bungalo_slack_bot_token` to the existing bot token. Restrict access to this file and its backups.
+3. Add the following to Home Assistant's `configuration.yaml` and restart Bungalo.
+
+```yaml
+bungalo_automations:
+  bot_token: !secret bungalo_slack_bot_token
+  front_door:
+    slack_channel: "#home"
+```
+
+Omit the `front_door` block to inherit the Home Assistant channel. Each Python rule gets its own optional block. To add one, define another `StateAlert` alongside `front_door.py` and register it in [ALERTS](bungalo/plugins/bungalo_automations/__init__.py). Rebuild Bungalo to ship the rule.
+
+#### Running Home Assistant separately
 
 ```bash
 bungalo home-assistant
