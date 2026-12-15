@@ -200,6 +200,8 @@ Enable Home Assistant by setting `enabled = true` in your config:
 
 Bungalo launches two containers via Docker-in-Docker: the Home Assistant core container and a [Matter Server](https://github.com/matter-js/python-matter-server) sidecar for Matter device support. Both run on host network.
 
+Each Bungalo release pins both images so restarts keep the same versions. To upgrade either image, update its version tag and multi-platform digest in [home_assistant.py](bungalo/plugins/home_assistant.py), then release and deploy Bungalo. Back up both `~/.bungalo/home_assistant/config/` and `~/.bungalo/home_assistant/matter/` before deploying to preserve the configuration and Matter pairings.
+
 On first launch, Bungalo seeds a set of starter configuration files into `~/.bungalo/home_assistant/config/`, including a sunrise wake-up automation and a matching manual script. These are only written if the files don't already exist — your customizations are never overwritten.
 
 The bundled automations reference a placeholder `light.bedroom` entity. You'll need to update them to match your actual devices, either by editing the YAML files directly in `~/.bungalo/home_assistant/config/` or through the Home Assistant UI under **Settings → Automations & Scenes**. The same applies for any new integrations (Hue, Zigbee, etc.) — configure those through the HA UI at **Settings → Devices & Services**.
