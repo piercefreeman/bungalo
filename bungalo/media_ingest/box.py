@@ -1,7 +1,7 @@
 """
 Everything that happens on the machine holding the footage. Commands run over
 SSH so video never travels through Bungalo: frames come back as small JPEGs,
-and uploads go straight from the box to Studio with curl.
+and curl sends each part from the box to R2 using a URL issued by Studio.
 """
 
 import asyncio
@@ -11,6 +11,7 @@ import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import batched
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncContextManager, Literal
 from urllib.parse import quote
@@ -34,13 +35,14 @@ FRAME_TIMEOUT_SECONDS = 120
 
 # Studio's upload script sends this many parts at once.
 PARALLEL_PARTS = 4
+# Studio signs at most 32 parts per request.
+SIGN_BATCH = 32
 STUDIO_ATTEMPTS = 11
 # How often to read a running transcode's progress file.
 PROGRESS_SECONDS = 15.0
 RETRY_DELAY_SECONDS = 1.0
 MAX_RETRY_DELAY_SECONDS = 60.0
-# Answers that say to try again. A 429 isn't one: Studio sends it when too many
-# uploads are open, and the person who asked should hear that.
+# Studio's 429 means too many open uploads. R2's 429 is transient.
 _RETRYABLE_STATUSES = {408, 500, 502, 503, 504}
 # curl's exit statuses for failing to resolve or connect: nothing was sent.
 _NEVER_SENT = {6, 7}
@@ -56,9 +58,13 @@ _PATH_SETUP = "export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; "
 
 _PROGRESS_LINE = re.compile(r"^(\w+=\s*\S*|frame=.*|size=.*)$")
 
-# The link is the credential, so each URL goes to curl on stdin to stay out of `ps`.
+# Only Studio's R2 destinations may receive footage. Keep curl config to one line.
+_R2_URL = re.compile(r'https://[a-zA-Z0-9.-]+\.r2\.cloudflarestorage\.com/[^"\\\s#]+')
+
+# Both the Studio link and signed URLs are credentials. Keep them out of ps.
 _CURL = [
     "curl",
+    "--disable",
     "--config",
     "-",
     "--silent",
@@ -372,8 +378,6 @@ class Box:
         upload: StudioUpload,
         on_progress: UploadReporter | None = None,
     ) -> None:
-        remaining = iter(upload.missing)
-
         def length(number: int) -> int:
             return min(
                 upload.part_bytes, upload.size_bytes - (number - 1) * upload.part_bytes
@@ -386,22 +390,45 @@ class Box:
         async def send_remaining() -> None:
             nonlocal sent
             # A shared iterator hands each part to exactly one sender.
-            for number in remaining:
-                await self._send_part(path, link, upload, number)
+            for number, url in remaining:
+                await self._send_part(path, link, upload, number, url)
                 sent += length(number)
                 if on_progress:
                     await on_progress(sent, upload.size_bytes)
 
-        results = await asyncio.gather(
-            *(send_remaining() for _ in range(PARALLEL_PARTS)),
-            return_exceptions=True,
+        for batch in batched(upload.missing, SIGN_BATCH):
+            urls = await self._sign_parts(link, upload, batch)
+            remaining = iter(urls.items())
+            results = await asyncio.gather(
+                *(send_remaining() for _ in range(PARALLEL_PARTS)),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+    async def _sign_parts(
+        self, link: str, upload: StudioUpload, numbers: tuple[int, ...]
+    ) -> dict[int, str]:
+        status, body = await self._call(
+            link,
+            "POST",
+            f"/uploads/{upload.upload_id}/parts",
+            payload={"part_numbers": numbers},
         )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        if status != 200:
+            raise _refused(status, body, link)
+        try:
+            signed = json.loads(body)["urls"]
+            urls = {number: signed[str(number)] for number in numbers}
+            if all(_R2_URL.fullmatch(url) for url in urls.values()):
+                return urls
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise UploadFailed("Studio returned invalid R2 upload URLs")
 
     async def _send_part(
-        self, path: str, link: str, upload: StudioUpload, number: int
+        self, path: str, link: str, upload: StudioUpload, number: int, url: str
     ) -> None:
         # A part is copied out first so curl sends it with a known length.
         curl = shlex.join(
@@ -415,13 +442,14 @@ class Box:
             f"skip={number - 1} count=1 2>/dev/null || exit {_READ_FAILED}\n"
             f'{curl} "$slice"\n'
         )
-        status, body = await self._request(
-            f"/bin/sh -c {shlex.quote(script)}",
-            link,
-            f"/uploads/{upload.upload_id}/parts/{number}",
-        )
-        if status != 204:
-            raise _refused(status, body, link)
+        command = f"/bin/sh -c {shlex.quote(script)}"
+        status, _ = await self._request(command, url)
+        if status == 403:
+            # A slow batch or retries can outlive the signed URL.
+            fresh = await self._sign_parts(link, upload, (number,))
+            status, _ = await self._request(command, fresh[number])
+        if status != 200:
+            raise UploadFailed(f"R2 refused part {number} (HTTP {status})")
 
     async def _complete(self, link: str, upload: StudioUpload) -> None:
         status, body = await self._call(
@@ -444,19 +472,40 @@ class Box:
         suffix: str,
         *,
         repeatable: bool = True,
+        payload: dict[str, Any] | None = None,
     ) -> tuple[int, str]:
-        command = shlex.join([*_CURL, "--max-time", "600", "--request", method])
-        return await self._request(command, link, suffix, repeatable=repeatable)
+        command = [*_CURL, "--max-time", "600", "--request", method]
+        if payload is not None:
+            command.extend(
+                [
+                    "--header",
+                    "Content-Type: application/json",
+                    "--data",
+                    json.dumps(payload),
+                ]
+            )
+        return await self._request(
+            shlex.join(command),
+            link.rstrip("/") + suffix,
+            link=link,
+            repeatable=repeatable,
+        )
 
     async def _request(
-        self, command: str, link: str, suffix: str, *, repeatable: bool = True
+        self,
+        command: str,
+        url: str,
+        *,
+        link: str | None = None,
+        repeatable: bool = True,
     ) -> tuple[int, str]:
         """
-        Run a curl command against a Studio link until Studio gives a real
-        answer. A request that isn't `repeatable` is only tried again when it
+        Retry transient failures from Studio or R2.
+        A request that isn't `repeatable` is only tried again when it
         can't have been sent, since Studio would act on it twice.
         """
-        config = f'url = "{link.rstrip("/")}{suffix}"\n'.encode()
+        config = f'url = "{url}"\n'.encode()
+        retryable = _RETRYABLE_STATUSES if link else _RETRYABLE_STATUSES | {429}
         attempt = 1
         while True:
             result = await self.connection.run(
@@ -465,12 +514,19 @@ class Box:
             if result.exit_status == _READ_FAILED:
                 raise UploadFailed("Couldn't read the file on the box")
             body, _, code = _decode(result.stdout).rpartition("\n")
-            if result.exit_status == 0 and int(code) not in _RETRYABLE_STATUSES:
+            if result.exit_status == 0 and int(code) not in retryable:
                 return int(code), body
             sent = result.exit_status not in _NEVER_SENT
             if attempt == STUDIO_ATTEMPTS or (sent and not repeatable):
                 if result.exit_status == 0:
+                    if link is None:
+                        return int(code), body
                     raise _refused(int(code), body, link)
+                if link is None:
+                    # R2 errors and curl diagnostics can contain the signature.
+                    raise UploadFailed(
+                        f"R2 upload failed (curl exit {result.exit_status})"
+                    )
                 raise UploadFailed(
                     _redact(_decode(result.stderr).strip(), link)
                     or f"curl exited with {result.exit_status}"

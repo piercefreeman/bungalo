@@ -1,15 +1,20 @@
+import asyncio
+import os
 from datetime import timedelta
 from pathlib import Path
 from typing import BinaryIO
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from bungalo import ipc
 from bungalo.app_manager import AppManager, utcnow
-from bungalo.backups.barman import _Supervisor, _verify, _warnings
 from bungalo.backups.barman.receiver import Receiver, ReceiverStatus
+from bungalo.backups.barman.supervisor import _Supervisor, _warnings
 from bungalo.backups.remote import RCloneSync
 from bungalo.config.config import BarmanBackup, BungaloConfig
+from bungalo.constants import WORKER_RCLONE_CONFIG_FILE, Service
+from bungalo.plugins import barman
 
 
 def test_alert_thresholds(status: ReceiverStatus):
@@ -34,6 +39,37 @@ def supervisor(job: BarmanBackup):
     )
     with patch.object(AppManager, "get", return_value=AppManager()):
         return _Supervisor(Receiver(job), config, AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_failed_primary_probe_clears_readiness(
+    supervisor: _Supervisor, status: ReceiverStatus, monkeypatch, tmp_path: Path
+):
+    monkeypatch.setattr(ipc, "RUN", tmp_path)
+    supervisor.supervised = True
+    supervisor.last_restore = utcnow()
+    receiver = supervisor.receiver
+    receiver.container = Mock(returncode=None)
+    status.active = True
+    observations = []
+
+    async def after_poll(delay: int):
+        observations.append(barman.ready(supervisor.config))
+        if len(observations) == 2:
+            raise asyncio.CancelledError
+
+    with (
+        patch.object(
+            receiver,
+            "maintain",
+            side_effect=[(status, False), TimeoutError("primary offline")],
+        ),
+        patch.object(receiver, "latest", return_value=("base", utcnow())),
+        patch.object(asyncio, "sleep", side_effect=after_poll),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await supervisor._watch()
+    assert observations == [True, False]
 
 
 @pytest.mark.asyncio
@@ -82,8 +118,17 @@ async def test_supervisor_retries_and_reports(supervisor: _Supervisor):
     assert supervisor.last_restore
 
 
+async def drill(base: str, archive: BinaryIO):
+    archive.write(base.encode())
+    if base == "broken":
+        raise RuntimeError("bad backup")
+
+
 @pytest.mark.asyncio
-async def test_export_only_after_successful_restore(job: BarmanBackup, tmp_path: Path):
+@pytest.mark.parametrize("supervised", [False, True])
+async def test_export_only_after_successful_restore(
+    job: BarmanBackup, tmp_path: Path, supervised: bool
+):
     config = BungaloConfig.model_validate(
         {
             "slack": {"app_token": "test", "bot_token": "test", "channel": "#test"},
@@ -104,21 +149,43 @@ async def test_export_only_after_successful_restore(job: BarmanBackup, tmp_path:
         }
     )
     receiver = Receiver(config.backups.barman[0])
+    supervisor = _Supervisor(receiver, config, AsyncMock(), supervised=supervised)
     folder = tmp_path / "share" / "dumps" / "barman-app"
+    rclone = f"[nas]\ntype = alias\nremote = {tmp_path}\n"
+    worker_config = tmp_path / "worker.conf"
+    worker_config.write_text(rclone)
+    execute = asyncio.create_subprocess_exec
 
     async def local_config(sync: RCloneSync):
-        sync.config_path.write_text(f"[nas]\ntype = alias\nremote = {tmp_path}\n")
+        assert not supervised
+        sync.config_path.write_text(rclone)
 
-    async def drill(base: str, archive: BinaryIO):
-        archive.write(base.encode())
-        if base == "broken":
-            raise RuntimeError("bad backup")
+    async def export(*args: str, **kwargs):
+        if not supervised:
+            return await execute(*args, **kwargs)
+        assert args[:6] == (
+            "docker",
+            "exec",
+            "-i",
+            "-e",
+            f"RCLONE_CONFIG={WORKER_RCLONE_CONFIG_FILE}",
+            Service.WORKER.container_name,
+        )
+        assert job.password.get_secret_value() not in " ".join(args)
+        # Run the exact worker shell command against a real local rclone remote.
+        return await execute(
+            *args[args.index("sh") :],
+            env={**os.environ, "RCLONE_CONFIG": str(worker_config)},
+            **kwargs,
+        )
 
     with (
         patch.object(RCloneSync, "write_config", local_config),
         patch.object(receiver, "drill", side_effect=drill),
+        patch.object(asyncio, "create_subprocess_exec", side_effect=export) as upload,
     ):
-        await _verify(receiver, "good", config, AsyncMock())
+        await supervisor._verify("good")
         with pytest.raises(RuntimeError, match="bad backup"):
-            await _verify(receiver, "broken", config, AsyncMock())
+            await supervisor._verify("broken")
+        upload.assert_awaited_once()
     assert [path.read_bytes() for path in folder.iterdir()] == [b"good"]

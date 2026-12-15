@@ -360,7 +360,7 @@ function SystemMetricsCard({
   );
 }
 
-export function DashboardClient({ host }: { host: string }) {
+export function DashboardClient() {
   const [data, setData] = useState<AppState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -391,9 +391,6 @@ export function DashboardClient({ host }: { host: string }) {
   const completedTasks = data?.tasks.filter((task) => task.status === "completed");
   const activeServices =
     data?.services.filter((service) => service.state.toLowerCase() === "running") ?? [];
-
-  // Extract hostname from host (remove port if present)
-  const hostname = host.split(':')[0];
 
   return (
     <main className="mx-auto flex min-h-screen w-full flex-col">
@@ -464,7 +461,7 @@ export function DashboardClient({ host }: { host: string }) {
                 >
                   {reachable ? (
                     <a
-                      href={`http://${hostname}:${svc.port}`}
+                      href={`http://${window.location.hostname}:${svc.port}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="block"

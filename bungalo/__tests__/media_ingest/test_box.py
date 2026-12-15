@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import time
 from contextlib import nullcontext
@@ -71,6 +72,8 @@ class FakeConnection:
 
 TOKEN = "abc_DEF-123"
 PATH = "/Volumes/CARD/my clip.mov"
+SIGN = "POST /uploads/up1/parts"
+R2 = "https://bucket.account.r2.cloudflarestorage.com/clip"
 
 
 def _opened(missing: list[int], upload_id: str = "up1", size: int = 70) -> FakeResult:
@@ -90,6 +93,7 @@ class FakeStudio:
     def __init__(self, *answers: tuple[str, FakeResult]):
         self.answers = list(answers)
         self.requests: list[str] = []
+        self.batches: list[list[int]] = []
         self.commands: list[str] = []
         self.size = 70
         self.mtimes: list[int] = []
@@ -108,12 +112,24 @@ class FakeStudio:
         )
         request = f"{method} {suffix}"
         self.requests.append(request)
+        if request == SIGN:
+            args = shlex.split(command)
+            self.batches.append(
+                json.loads(args[args.index("--data") + 1])["part_numbers"]
+            )
         for index, (expected, answer) in enumerate(self.answers):
             if expected == request:
                 del self.answers[index]
                 return answer
+        if request == SIGN:
+            urls = {
+                n: f"{R2}?partNumber={n}&X-Amz-Signature=secret{len(self.batches)}"
+                for n in self.batches[-1]
+            }
+            return FakeResult(stdout=json.dumps({"urls": urls}).encode() + b"\n200")
         if method == "PUT":
-            return FakeResult(stdout=b"\n204")
+            assert url.startswith(R2)
+            return FakeResult(stdout=b"\n200")
         if method == "POST" and "?filename=" in suffix:
             return _opened([1, 2, 3])
         if method == "DELETE":
@@ -130,7 +146,7 @@ def no_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("bungalo.media_ingest.box.RETRY_DELAY_SECONDS", 0)
 
 
-ALL_PARTS = [f"PUT /uploads/up1/parts/{number}" for number in (1, 2, 3)]
+ALL_PARTS = [f"PUT {R2}?partNumber={n}&X-Amz-Signature=secret1" for n in (1, 2, 3)]
 COMPLETE = "POST /uploads/up1/complete"
 
 
@@ -140,8 +156,9 @@ async def test_upload_sends_every_part_then_completes() -> None:
     await Box(studio).upload(PATH, LINK)
     assert studio.requests[0] == "POST /uploads?filename=my%20clip.mov&size_bytes=70"
     assert studio.parts == ALL_PARTS
+    assert studio.batches == [[1, 2, 3]]
     assert studio.requests[-1] == COMPLETE
-    assert not any(TOKEN in command for command in studio.commands)
+    assert not any(TOKEN in c or "secret" in c for c in studio.commands)
     part_three = next(c for c in studio.commands if "skip=2" in c)
     assert "bs=32" in part_three and "my clip.mov" in part_three
 
@@ -154,9 +171,11 @@ async def test_resuming_sends_only_what_studio_is_missing() -> None:
     await box.send_upload(PATH, LINK, upload)
     assert studio.requests == [
         "GET /uploads/up1",
-        "PUT /uploads/up1/parts/2",
+        SIGN,
+        ALL_PARTS[1],
         COMPLETE,
     ]
+    assert studio.batches == [[2]]
 
 
 @pytest.mark.asyncio
@@ -189,12 +208,13 @@ async def test_an_upload_that_cant_be_resumed_starts_again(answer: FakeResult) -
 @pytest.mark.asyncio
 async def test_lost_connections_and_server_errors_are_retried() -> None:
     studio = FakeStudio(
-        ("PUT /uploads/up1/parts/2", FakeResult(exit_status=7, stdout=b"\n000")),
-        ("PUT /uploads/up1/parts/2", FakeResult(stdout=b"Bad gateway\n502")),
+        (ALL_PARTS[1], FakeResult(exit_status=7, stdout=b"\n000")),
+        (ALL_PARTS[1], FakeResult(stdout=b"Bad gateway\n502")),
+        (ALL_PARTS[1], FakeResult(stdout=b"\n429")),
         (COMPLETE, FakeResult(exit_status=52, stdout=b"\n000")),
     )
     await Box(studio).upload(PATH, LINK)
-    assert studio.requests.count("PUT /uploads/up1/parts/2") == 3
+    assert studio.requests.count(ALL_PARTS[1]) == 4
     assert studio.requests.count(COMPLETE) == 2
 
 
@@ -230,7 +250,7 @@ async def test_opening_is_retried_when_it_was_never_sent() -> None:
 @pytest.mark.asyncio
 async def test_a_missing_upload_does_not_close_the_link() -> None:
     gone = FakeResult(stdout=b'{"detail": "No upload"}\n404')
-    studio = FakeStudio(("PUT /uploads/up1/parts/1", gone))
+    studio = FakeStudio((SIGN, gone))
     box = Box(studio)
     with pytest.raises(UploadFailed, match="No upload") as failed:
         await box.send_upload(PATH, LINK, await box.open_upload(PATH, LINK))
@@ -259,20 +279,70 @@ async def test_a_closed_link_is_reported_as_closed() -> None:
 
 @pytest.mark.asyncio
 async def test_a_file_that_cant_be_read_is_not_retried() -> None:
-    studio = FakeStudio(("PUT /uploads/up1/parts/1", FakeResult(exit_status=125)))
+    studio = FakeStudio((ALL_PARTS[0], FakeResult(exit_status=125)))
     with pytest.raises(UploadFailed, match="Couldn't read"):
         await Box(studio).upload(PATH, LINK)
-    assert studio.requests.count("PUT /uploads/up1/parts/1") == 1
+    assert studio.requests.count(ALL_PARTS[0]) == 1
 
 
 @pytest.mark.asyncio
 async def test_a_one_shot_upload_is_discarded_when_a_part_fails() -> None:
-    refused = FakeResult(stdout=b'{"detail": "Wrong size"}\n422')
-    studio = FakeStudio(("PUT /uploads/up1/parts/1", refused))
-    with pytest.raises(UploadFailed, match="Wrong size"):
+    refused = FakeResult(stdout=b'{"detail": "secret1"}\n400')
+    studio = FakeStudio((ALL_PARTS[0], refused))
+    with pytest.raises(UploadFailed, match="HTTP 400") as failed:
         await Box(studio).upload(PATH, LINK)
+    assert "secret" not in failed.value.reason
     assert "DELETE /uploads/up1" in studio.requests
     assert COMPLETE not in studio.requests
+
+
+@pytest.mark.asyncio
+async def test_an_expired_url_is_replaced_just_for_that_part() -> None:
+    studio = FakeStudio((ALL_PARTS[2], FakeResult(stdout=b"\n403")))
+    await Box(studio).upload(PATH, LINK)
+    assert studio.batches == [[1, 2, 3], [3]]
+    assert ALL_PARTS[2].replace("secret1", "secret2") in studio.parts
+    assert studio.requests[-1] == COMPLETE
+
+
+@pytest.mark.asyncio
+async def test_only_the_next_batch_of_missing_parts_is_signed() -> None:
+    studio = FakeStudio()
+    upload = StudioUpload(
+        upload_id=UploadSessionID("up1"),
+        size_bytes=1100,
+        part_bytes=32,
+        missing=list(range(2, 36)),
+    )
+    await Box(studio)._send_parts(PATH, LINK, upload)
+    assert studio.batches == [list(range(2, 34)), [34, 35]]
+    assert len(studio.parts) == 34
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://account.r2.cloudflarestorage.com/clip",
+        "https://account.r2.cloudflarestorage.com.example.com/clip",
+        f'{R2}"\nurl = "https://example.com/',
+    ],
+)
+async def test_an_invalid_destination_stops_before_any_put(url: str) -> None:
+    body = json.dumps({"urls": {1: url, 2: R2, 3: R2}}).encode()
+    studio = FakeStudio((SIGN, FakeResult(stdout=body + b"\n200")))
+    with pytest.raises(UploadFailed, match="invalid R2"):
+        await Box(studio).upload(PATH, LINK)
+    assert not studio.parts
+
+
+@pytest.mark.asyncio
+async def test_curl_errors_do_not_expose_the_signed_url() -> None:
+    lost = FakeResult(exit_status=7, stderr=ALL_PARTS[0].encode())
+    studio = FakeStudio(*[(ALL_PARTS[0], lost)] * box_module.STUDIO_ATTEMPTS)
+    with pytest.raises(UploadFailed, match="curl exit 7") as failed:
+        await Box(studio).upload(PATH, LINK)
+    assert "secret" not in failed.value.reason
 
 
 @pytest.mark.asyncio

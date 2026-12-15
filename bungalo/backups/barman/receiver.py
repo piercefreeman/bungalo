@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from bungalo.config.config import BarmanBackup
+from bungalo.constants import Service
 from bungalo.logger import LOGGER
 
 IMAGE_DIR = Path(__file__).parent
@@ -96,12 +97,18 @@ minimum_redundancy = 2
 """
 
 
+def receiver_name(job: BarmanBackup) -> str:
+    """Use one stable name for a primary's container and persistent catalog."""
+    return f"{Service.BARMAN.container_name}-{job.name}"
+
+
 class Receiver:
     """Run Barman commands against a single persistent, private Docker volume."""
 
-    def __init__(self, job: BarmanBackup):
+    def __init__(self, job: BarmanBackup, network: str = "bridge"):
         self.job = job
-        self.name = f"bungalo-barman-{job.name}"
+        self.network = network
+        self.name = receiver_name(job)
         version = hashlib.sha256((IMAGE_DIR / "Dockerfile").read_bytes()).hexdigest()[
             :12
         ]
@@ -109,7 +116,7 @@ class Receiver:
         self.slot = f"bungalo_{job.name}"
 
     @asynccontextmanager
-    async def running(self, network: str = "host") -> AsyncIterator[None]:
+    async def running(self) -> AsyncIterator[None]:
         """Start the receiver with private credentials and keep the catalog on exit."""
         if not await _docker("image", "ls", "-q", self.image):
             await _docker(
@@ -132,7 +139,11 @@ class Receiver:
             "--name",
             self.name,
             "--network",
-            network,
+            self.network,
+            "--read-only",
+            "--tmpfs",
+            "/tmp:mode=1777,nosuid,nodev,noexec",
+            "--pids-limit=256",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--mount",
@@ -355,6 +366,7 @@ class Receiver:
                 "--name",
                 name,
                 "--network=none",
+                "--pids-limit=256",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--mount",

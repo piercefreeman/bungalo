@@ -3,13 +3,16 @@ import os
 import shlex
 import subprocess
 import tarfile
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import asyncssh
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 
 from bungalo.app_manager import AppManager, utcnow
@@ -17,6 +20,7 @@ from bungalo.backups import postgres
 from bungalo.config import BungaloConfig
 from bungalo.config.config import PostgresBackup
 from bungalo.config.endpoints import SFTPEndpoint
+from bungalo.constants import Service
 
 
 @pytest.fixture
@@ -210,6 +214,44 @@ async def test_monitor_identity(
     }
 
 
+@pytest_asyncio.fixture
+async def restore_service(job: PostgresBackup, monkeypatch):
+    with TemporaryDirectory(dir="/tmp") as tmp:
+        monkeypatch.setattr(postgres, "RESTORE_DIR", Path(tmp))
+        task = asyncio.create_task(postgres.serve_restores(job))
+        try:
+            await asyncio.sleep(0)
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.asyncio
+async def test_worker_can_only_supply_archive(
+    job: PostgresBackup, restore_service, tmp_path: Path, monkeypatch
+):
+    worker = job.model_copy(
+        update={"restore_image": "other", "check_sql": "SELECT false"}
+    )
+    archive = tmp_path / "backup.tar"
+    archive.write_bytes(b"data" * 100000)
+    monkeypatch.setenv("BUNGALO_ROLE", Service.WORKER.value)
+
+    async def check(trusted, stream):
+        assert trusted == job
+        assert await asyncio.to_thread(stream.read) == archive.read_bytes()
+
+    with patch.object(postgres, "_restore_archive", side_effect=check) as run:
+        await postgres.restore(worker, str(archive), tmp_path / "rclone.conf")
+        run.assert_awaited_once()
+        worker.name = "unconfigured"
+        with pytest.raises(FileNotFoundError):
+            await postgres.restore(worker, str(archive), tmp_path / "rclone.conf")
+        run.assert_awaited_once()
+
+
 def _docker(*args: str):
     subprocess.run(["docker", *args], check=True, timeout=60)
 
@@ -220,7 +262,12 @@ def _docker(*args: str):
     not os.getenv("BUNGALO_TEST_POSTGRES"), reason="requires local Docker"
 )
 async def test_real_restore(
-    job: PostgresBackup, endpoint: SFTPEndpoint, tmp_path: Path, tablespace: bool
+    job: PostgresBackup,
+    endpoint: SFTPEndpoint,
+    tmp_path: Path,
+    tablespace: bool,
+    monkeypatch,
+    restore_service,
 ):
     """Exercise SSH and Docker with a local directory and encrypted rclone mirror."""
     conf = tmp_path / "rclone.conf"
@@ -326,6 +373,8 @@ async def test_real_restore(
     current = await postgres.latest(folder, conf)
     assert current
     source = f"{folder}/{current[1]}"
+    if tablespace:
+        monkeypatch.setenv("BUNGALO_ROLE", Service.WORKER.value)
     await postgres.restore(job, source, conf)
     job.check_sql = "SELECT count(*) = 3 FROM items"
     with pytest.raises(RuntimeError, match="check_sql must return true"):

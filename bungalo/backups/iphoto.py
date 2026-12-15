@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import batched
@@ -20,7 +21,7 @@ from tzlocal import get_localzone
 
 from bungalo.app_manager import AppManager
 from bungalo.backups.nas import mount_smb
-from bungalo.config import BungaloConfig
+from bungalo.config.config import WorkerConfig
 from bungalo.config.endpoints import NASEndpoint
 from bungalo.constants import DEFAULT_PYICLOUD_COOKIE_PATH
 from bungalo.logger import CONSOLE, LOGGER
@@ -316,7 +317,9 @@ class iPhotoSync:
             return
 
 
-async def main(config: BungaloConfig) -> None:
+async def run_iphoto_backup(
+    config: WorkerConfig, *, output: Path | None = None
+) -> None:
     """
     Main entry point for iPhoto backup process.
 
@@ -362,12 +365,16 @@ async def main(config: BungaloConfig) -> None:
             last_run_at=start_time,
         )
         try:
-            with mount_smb(
-                server=endpoint.ip_address,
-                share=config.iphoto.output.drive_name,
-                username=endpoint.username,
-                password=endpoint.password.get_secret_value(),
-                domain=endpoint.domain,
+            with (
+                nullcontext(output)
+                if output
+                else mount_smb(
+                    server=endpoint.ip_address,
+                    share=config.iphoto.output.drive_name,
+                    username=endpoint.username,
+                    password=endpoint.password.get_secret_value(),
+                    domain=endpoint.domain,
+                )
             ) as mount_dir:
                 CONSOLE.print(f"SMB share mounted at: {mount_dir}")
 
@@ -379,7 +386,7 @@ async def main(config: BungaloConfig) -> None:
                     slack_client=slack_client,
                     cookie_path=Path(DEFAULT_PYICLOUD_COOKIE_PATH).expanduser(),
                     # Re-define the output location relative to the mount point
-                    output_path=Path(mount_dir) / config.iphoto.output.path,
+                    output_path=output or Path(mount_dir) / config.iphoto.output.path,
                 )
 
                 await iphoto_sync.sync()

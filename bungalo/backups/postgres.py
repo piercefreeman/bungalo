@@ -2,25 +2,31 @@
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import shutil
+import socket
 import tarfile
 import time
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from uuid import uuid4
 
+from bungalo import ipc
 from bungalo.app_manager import AppManager, utcnow
 from bungalo.backups.remote import RCloneSync, validate_endpoints
-from bungalo.config.config import BungaloConfig, PostgresBackup
+from bungalo.config.config import PostgresBackup, WorkerConfig
 from bungalo.config.endpoints import SFTPEndpoint
+from bungalo.constants import Service
 from bungalo.logger import LOGGER
 from bungalo.slack import SlackClient, notice
 from bungalo.ssh import connect_endpoint
 
+RESTORE_DIR = ipc.RUN / "restore"
 POLL = timedelta(minutes=15)
 STAMP = "%Y%m%dT%H%M%S%fZ"
 ARCHIVE = re.compile(r"bungalo-pg-(\d{8}T\d{12}Z)-(\d+)\.tar")
@@ -31,7 +37,9 @@ async def _run(*args: str, stdin: BinaryIO | None = None) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=stdin,
-        stdout=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE
+        if args[:2] == ("rclone", "lsjson")
+        else asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -55,7 +63,7 @@ async def _run(*args: str, stdin: BinaryIO | None = None) -> bytes:
             }.get(proc.returncode, "starting the disposable PostgreSQL server")
             raise RuntimeError(f"Restore failed while {stage} (exit {proc.returncode})")
         raise RuntimeError(f"{args[0]} {args[1]} exited with code {proc.returncode}")
-    return output
+    return output or b""
 
 
 def _pack(directory: Path) -> Path:
@@ -143,37 +151,93 @@ async def restore(job: PostgresBackup, source: str, config: Path) -> None:
             )
         except RuntimeError as exc:
             raise RuntimeError(f"Offsite download failed. {exc}") from exc
-        name = f"bungalo_restore_{uuid4().hex}"
         with archive.open("rb") as stream:
-            try:
-                await _run(
-                    "docker",
-                    "run",
-                    "--rm",
-                    "-i",
-                    "--name",
-                    name,
-                    "--network=none",
-                    "--user=postgres",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
-                    "--entrypoint=sh",
-                    job.restore_image,
-                    "-eu",
-                    "-c",
-                    _RESTORE,
-                    "restore",
-                    name,
-                    job.database,
-                    job.check_sql,
-                    stdin=stream,
-                )
-            except (TimeoutError, asyncio.CancelledError):
+            if os.environ.get("BUNGALO_ROLE") == Service.WORKER:
+                await _request_restore(job, stream)
+            else:
+                await _restore_archive(job, stream)
+
+
+def _restore_socket(job: PostgresBackup) -> str:
+    # Keep long job names within the Unix socket path limit.
+    return str(RESTORE_DIR / sha256(job.name.encode()).hexdigest()[:32])
+
+
+async def _request_restore(job: PostgresBackup, stream: BinaryIO) -> None:
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.setblocking(False)
+        async with asyncio.timeout(3660):
+            await loop.sock_connect(channel, _restore_socket(job))
+            await loop.sock_sendfile(channel, stream)
+            channel.shutdown(socket.SHUT_WR)
+            result = await loop.sock_recv(channel, 256)
+            if result != b"1":
+                raise RuntimeError(result.decode() or "Restore service disconnected")
+
+
+async def serve_restores(job: PostgresBackup) -> None:
+    """Run one restore at a time. Only archive bytes come from the worker."""
+    path = _restore_socket(job)
+    Path(path).unlink(missing_ok=True)
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path)
+        os.chmod(path, 0o666)
+        server.listen(1)
+        server.setblocking(False)
+        while True:
+            channel, _ = await loop.sock_accept(server)
+            with channel:
+                channel.setblocking(True)
                 try:
-                    await _run("docker", "rm", "-f", name)
-                except RuntimeError:
-                    LOGGER.warning("Could not confirm removal of %s", name)
-                raise
+                    with channel.makefile("rb") as stream:
+                        await _restore_archive(job, stream)
+                    result = b"1"
+                except RuntimeError as exc:
+                    result = str(exc).encode()
+                except TimeoutError:
+                    result = b"Restore timed out"
+                channel.setblocking(False)
+                try:
+                    async with asyncio.timeout(5):
+                        await loop.sock_sendall(channel, result)
+                except OSError:
+                    pass
+
+
+async def _restore_archive(job: PostgresBackup, stream: BinaryIO) -> None:
+    name = f"bungalo_restore_{uuid4().hex}"
+    try:
+        await _run(
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--name",
+            name,
+            "--network=none",
+            "--user=postgres",
+            "--cap-drop=ALL",
+            "--pids-limit=256",
+            "--security-opt=no-new-privileges",
+            "--entrypoint=sh",
+            job.restore_image,
+            "-eu",
+            "-c",
+            _RESTORE,
+            "restore",
+            name,
+            job.database,
+            job.check_sql,
+            stdin=stream,
+        )
+    except (TimeoutError, asyncio.CancelledError):
+        try:
+            await _run("docker", "rm", "-f", name)
+        except RuntimeError:
+            LOGGER.warning("Could not confirm removal of %s", name)
+        raise
 
 
 async def latest(folder: str, config: Path) -> tuple[datetime, str] | None:
@@ -292,7 +356,7 @@ async def _monitor(
         await asyncio.sleep(interval.total_seconds())
 
 
-async def run_postgres_backups(config: BungaloConfig) -> None:
+async def run_postgres_backups(config: WorkerConfig) -> None:
     """Run independent dump schedules and NAS and B2 monitors until cancelled."""
     if not config.backups.postgres:
         raise ValueError(

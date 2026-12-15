@@ -114,7 +114,7 @@ async def primary():
         check_user="app",
         check_sql="SELECT count(*) = 1 FROM items",
     )
-    receiver = Receiver(job)
+    receiver = Receiver(job, network=name)
     await _docker("network", "create", "--internal", name)
     try:
         await _docker(
@@ -178,7 +178,7 @@ INSERT INTO items VALUES (1);""")
 async def test_streaming_backup(primary, tmp_path: Path):
     receiver, sql = primary
     job = receiver.job
-    async with receiver.running(network=job.name):
+    async with receiver.running():
         with pytest.raises(ValueError, match="max_slot_wal_keep_size"):
             await receiver.maintain()
         await sql("ALTER SYSTEM SET max_slot_wal_keep_size = '256MB'")
@@ -209,7 +209,7 @@ async def test_streaming_backup(primary, tmp_path: Path):
     assert (await sql("SELECT wal_status FROM pg_replication_slots")).strip() == b"lost"
     await sql("ALTER SYSTEM SET max_slot_wal_keep_size = '256MB'")
     await sql("SELECT pg_reload_conf()")
-    async with receiver.running(network=job.name):
+    async with receiver.running():
         assert (await receiver.maintain())[1]
         await asyncio.sleep(4)
         assert (await receiver.maintain())[0].active
@@ -228,12 +228,23 @@ async def test_streaming_backup(primary, tmp_path: Path):
                 timeout=8,
             )
         )
-        await asyncio.sleep(4)
         progress = "SELECT count(*) FROM pg_stat_progress_basebackup"
-        assert await sql(progress) == b"1\n"
+        async with asyncio.timeout(7):
+            while await sql(progress) != b"1\n":
+                await asyncio.sleep(0.25)
         with pytest.raises(TimeoutError):
             await slow
-        assert await sql(progress) == b"0\n"
+        # The primary can still be sending buffered data when the client exits.
+        async with asyncio.timeout(10):
+            while await sql(progress) != b"0\n":
+                await asyncio.sleep(0.25)
+        await _docker(
+            "exec",
+            receiver.name,
+            "sh",
+            "-ec",
+            "! grep -xs pg_basebackup /proc/[0-9]*/comm",
+        )
 
         # Suspend archiving and leave a completed segment queued alongside an error.
         with patch.object(receiver, "command"):

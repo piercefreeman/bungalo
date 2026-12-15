@@ -14,7 +14,7 @@ def _collect_top_processes() -> list[dict[str, Any]]:
     processes = []
     primed_processes: list[psutil.Process] = []
 
-    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
             proc.cpu_percent(interval=None)
             primed_processes.append(proc)
@@ -27,8 +27,7 @@ def _collect_top_processes() -> list[dict[str, Any]]:
         try:
             cpu_percent = proc.cpu_percent(interval=None)
             memory_percent = proc.memory_percent()
-            cmdline = proc.info.get("cmdline") or []
-            command = " ".join(cmdline) if cmdline else proc.info.get("name") or ""
+            command = proc.info.get("name") or ""
             processes.append(
                 {
                     "pid": proc.pid,
