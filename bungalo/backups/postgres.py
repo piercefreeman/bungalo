@@ -198,8 +198,10 @@ async def serve_restores(job: PostgresBackup) -> None:
                     result = str(exc).encode()
                 except TimeoutError:
                     result = b"Restore timed out"
+                channel.setblocking(False)
                 try:
-                    channel.sendall(result)
+                    async with asyncio.timeout(5):
+                        await loop.sock_sendall(channel, result)
                 except OSError:
                     pass
 
