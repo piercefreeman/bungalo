@@ -9,8 +9,14 @@ from bungalo.config import BungaloConfig
 from bungalo.logger import CONSOLE
 from bungalo.slack import SlackClient
 
-HOME_ASSISTANT_IMAGE = "ghcr.io/home-assistant/home-assistant:stable"
-MATTER_SERVER_IMAGE = "ghcr.io/matter-js/python-matter-server:stable"
+HOME_ASSISTANT_IMAGE = (
+    "ghcr.io/home-assistant/home-assistant:2026.12.2"
+    "@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d"
+)
+MATTER_SERVER_IMAGE = (
+    "ghcr.io/matter-js/python-matter-server:8.1.2"
+    "@sha256:6827e352011e2d8c2bde771e446fcf72acc49150ef66bad978816bac1762aad3"
+)
 CONTAINER_NAME = "bungalo-home-assistant"
 MATTER_CONTAINER_NAME = "bungalo-matter-server"
 DOCKER_READY_TIMEOUT = 60  # seconds
