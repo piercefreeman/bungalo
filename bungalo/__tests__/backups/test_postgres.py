@@ -49,7 +49,7 @@ def endpoint() -> SFTPEndpoint:
 
 
 def test_postgres_paths(job: PostgresBackup, endpoint: SFTPEndpoint):
-    sync = [
+    sync: list[dict[str, object]] = [
         dict(src="nas:nas://share", dst="b2:us://bucket-us"),
         dict(src="nas:nas://share/data", dst="b2:eu://bucket-eu/backup"),
     ]
@@ -81,6 +81,11 @@ def test_postgres_paths(job: PostgresBackup, endpoint: SFTPEndpoint):
         "us:bucket-us/data/postgres/app",
         "eu:bucket-eu/backup/postgres/app",
     ]
+    for pattern in ["/data/postgres/**", "*.tar"]:
+        sync[0]["exclude"] = [pattern]
+        with pytest.raises(ValidationError, match="must not have exclusions"):
+            parse()
+    del sync[0]["exclude"]
     sync.append(dict(src="sftp:server:///data", dst="nas:nas://share/data"))
     with pytest.raises(ValidationError, match="could erase"):
         parse()
@@ -159,7 +164,12 @@ async def test_stale_then_fresh_mirror(job: PostgresBackup, tmp_path: Path):
         pytest.raises(asyncio.CancelledError),
     ):
         await postgres._monitor(
-            job, "us:bucket/app", tmp_path, slack, sync_interval=timedelta(hours=6)
+            job,
+            "us:bucket/app",
+            tmp_path,
+            slack,
+            asyncio.Semaphore(1),
+            sync_interval=timedelta(hours=6),
         )
     restore.assert_awaited_once_with(job, "us:bucket/app/today.tar", tmp_path)
     messages = [call.args[0] for call in slack.create_status.await_args_list]
@@ -181,7 +191,9 @@ async def test_vanished_nas_archive_alerts_immediately(
         patch.object(asyncio, "sleep", side_effect=[None, asyncio.CancelledError]),
         pytest.raises(asyncio.CancelledError),
     ):
-        await postgres._monitor(job, "nas:share/app", tmp_path, slack)
+        await postgres._monitor(
+            job, "nas:share/app", tmp_path, slack, asyncio.Semaphore(1)
+        )
     restore.assert_not_called()
     assert manager._services["postgres_monitor_app · nas:share/app"].state == "error"
     assert "No complete backup" in slack.create_status.await_args.args[0]
@@ -193,6 +205,7 @@ async def test_monitor_identity(
 ):
     manager = AppManager()
     slack = AsyncMock()
+    slots = asyncio.Semaphore(1)
     with (
         patch.object(AppManager, "get", return_value=manager),
         patch.object(postgres, "latest", side_effect=[None, RuntimeError("offline")]),
@@ -202,16 +215,70 @@ async def test_monitor_identity(
         for folder in ("us:one/app", "us:two/app"):
             with pytest.raises(asyncio.CancelledError):
                 await postgres._monitor(
-                    job, folder, tmp_path, slack, sync_interval=timedelta(hours=6)
+                    job,
+                    folder,
+                    tmp_path,
+                    slack,
+                    slots,
+                    sync_interval=timedelta(hours=6),
                 )
         job.name = "app_us"
         with pytest.raises(asyncio.CancelledError):
-            await postgres._backup_loop(job, endpoint, tmp_path, slack)
+            await postgres._backup_loop(job, endpoint, tmp_path, slack, slots)
+    assert not slots.locked()
     assert {name: status.state for name, status in manager._services.items()} == {
         "postgres_monitor_app · us:one/app": "idle",
         "postgres_monitor_app · us:two/app": "error",
         "postgres_dump_app_us": "idle",
     }
+
+
+@pytest.mark.asyncio
+async def test_shared_staging_limit(
+    job: PostgresBackup, endpoint: SFTPEndpoint, tmp_path: Path
+):
+    slots = asyncio.Semaphore(3)
+    slack = AsyncMock()
+    active = peak = 0
+    pause = asyncio.sleep
+
+    async def stage(*args):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await pause(0)
+        active -= 1
+        return "saved"
+
+    async with asyncio.timeout(5):
+        with (
+            patch.object(AppManager, "get", return_value=AppManager()),
+            patch.object(postgres, "backup", side_effect=stage) as dump,
+            patch.object(postgres, "restore", side_effect=stage) as restore,
+            patch.object(postgres, "latest", return_value=(utcnow(), "fresh.tar")),
+            patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError),
+        ):
+            tasks = []
+            for i in range(12):
+                db = job.model_copy(update={"name": f"db{i}"})
+                tasks.append(
+                    postgres._backup_loop(db, endpoint, tmp_path, slack, slots)
+                )
+                for mirror in ("us", "eu"):
+                    tasks.append(
+                        postgres._monitor(
+                            db,
+                            mirror,
+                            tmp_path,
+                            slack,
+                            slots,
+                            sync_interval=timedelta(hours=6),
+                        )
+                    )
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(isinstance(result, asyncio.CancelledError) for result in results)
+    assert (dump.await_count, restore.await_count, peak) == (12, 24, 3)
+    assert not slots.locked()
 
 
 @pytest_asyncio.fixture
@@ -350,6 +417,7 @@ async def test_real_restore(
             asyncssh.SSHServer,
             endpoint.host,
             0,
+            kex_algs=["mlkem768x25519-sha256"],
             server_host_keys=[host],
             authorized_client_keys=str(authorized),
             process_factory=execute,

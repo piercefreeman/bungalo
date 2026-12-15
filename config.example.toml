@@ -50,6 +50,7 @@ dashboard_clients = ["100.64.0.11"]
 # [[backups.sync]]
 #   src = "sftp:remote-server:///srv/data"
 #   dst = "nas:unifi-nas://Common_Drive/remote-server"
+#   exclude = ["/studio-db/postgres_data/**"]  # only after verifying restores
 
 [backups]
   slack_channel = "#backups"  # Sync and validation

@@ -67,6 +67,11 @@ class iPhotoBackupConfig(BaseSettings):
 class SyncPair(BaseSettings):
     src: FileLocation
     dst: FileLocation
+    exclude: list[str] = Field(default_factory=list)
+
+    @property
+    def exclude_args(self) -> list[str]:
+        return [f"--exclude={pattern}" for pattern in self.exclude]
 
 
 class PostgresBackup(BaseModel):
@@ -97,6 +102,10 @@ class PostgresBackup(BaseModel):
                 and src.endpoint_nickname == self.output.endpoint_nickname
                 and self.folder.is_relative_to(src.full_path)
             ):
+                if pair.exclude:
+                    raise ValueError(
+                        f"PostgreSQL mirror {dst} must not have exclusions"
+                    )
                 path = PurePosixPath(dst.full_path) / self.folder.relative_to(
                     src.full_path
                 )

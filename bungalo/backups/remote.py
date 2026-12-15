@@ -122,10 +122,6 @@ class RCloneSync:
         self.custom_rclone_args = custom_rclone_args or []
         self.status_callback = status_callback
 
-    async def _emit_status(self, detail: str) -> None:
-        if self.status_callback:
-            await self.status_callback(detail)
-
     async def write_config(self) -> None:
         config_lines = []
         for nickname, endpoint in self.endpoints.items():
@@ -201,7 +197,9 @@ class RCloneSync:
                         notice("Backup", "Checking files"),
                         parent_ts=core_status,
                     )
-                    await self._run_sync(resolved_src, resolved_dst, update_status)
+                    await self._run_sync(
+                        resolved_src, resolved_dst, update_status, *pair.exclude_args
+                    )
                     await self._alert(notice("Backup", "Sync complete", route))
             except Exception as exc:
                 CONSOLE.print(f"Traceback: {format_exc()}")
@@ -212,6 +210,10 @@ class RCloneSync:
                 encountered_error = True
         await self._emit_status("All sync pairs completed")
         return not encountered_error
+
+    async def _emit_status(self, detail: str) -> None:
+        if self.status_callback:
+            await self.status_callback(detail)
 
     @contextmanager
     def _pair_context(self, pair: SyncPair) -> Generator[tuple[str, str], None, None]:
@@ -237,7 +239,9 @@ class RCloneSync:
             case _:
                 assert_never(endpoint)
 
-    async def _run_sync(self, src: str, dst: str, update_status: SlackMessage) -> None:
+    async def _run_sync(
+        self, src: str, dst: str, update_status: SlackMessage, *filters: str
+    ) -> None:
         process = await asyncio.create_subprocess_exec(
             "rclone",
             "sync",
@@ -251,6 +255,7 @@ class RCloneSync:
             "--stats-log-level",
             "NOTICE",
             *self.custom_rclone_args,
+            *filters,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

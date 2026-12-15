@@ -141,6 +141,7 @@ async def test_sftp_sync_uses_only_configured_pairs_in_order(
             {
                 "src": "sftp:server:///srv/data",
                 "dst": "nas:mynas1://drive/folder/server",
+                "exclude": ["/db/**", "/other/**"],
             }
         )
     ]
@@ -157,6 +158,9 @@ async def test_sftp_sync_uses_only_configured_pairs_in_order(
     if include_b2:
         expected_paths.append(("mynas1:drive/folder", "myb2:bucket/folder"))
     assert [command[4:6] for command in commands] == expected_paths
+    assert commands[0][-2:] == ("--exclude=/db/**", "--exclude=/other/**")
+    if include_b2:
+        assert not any(arg.startswith("--exclude") for arg in commands[1])
     assert all(command[:2] == ("rclone", "sync") for command in commands)
     assert all(
         "--use-json-log" in cmd and "--log-format" not in cmd for cmd in commands
@@ -276,12 +280,17 @@ async def test_local_file_sync(tmp_path: Path) -> None:
     test_subdir.mkdir()
     (test_subdir / "nested.txt").write_text("Nested content")
     (source_dir / "small_test.txt").write_text("Hello, World!")
+    for directory in (source_dir, dest_dir):
+        (directory / "db").mkdir()
+    (source_dir / "db/wal").write_text("live")
+    (dest_dir / "db/previous").write_text("historical")
 
     # Create sync pairs for local directories
     sync_pairs = [
         SyncPair(
             src=f"file:local://{source_dir}",  # type: ignore
             dst=f"file:local://{dest_dir}",  # type: ignore
+            exclude=["/db/**"],
         )
     ]
 
@@ -308,6 +317,8 @@ async def test_local_file_sync(tmp_path: Path) -> None:
     assert (dest_dir / "small_test.txt").read_text() == "Hello, World!"
     assert (dest_dir / "subdir" / "nested.txt").exists()
     assert (dest_dir / "subdir" / "nested.txt").read_text() == "Nested content"
+    assert not (dest_dir / "db/wal").exists()
+    assert (dest_dir / "db/previous").read_text() == "historical"
 
     # Verify slack was updated with some log output
     mock_slack.create_status.assert_called()
