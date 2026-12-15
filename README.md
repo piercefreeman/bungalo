@@ -77,6 +77,43 @@ The third slash in `sftp:remote-server:///srv/data` makes `/srv/data` absolute. 
 
 Use a dedicated NAS destination: `sync` mirrors the source, including deleting destination files absent from the source. It does not preserve Unix ownership, permissions, or symlinks as a filesystem archive. This pair only writes to the NAS; it does not create a B2 backup. To include these files in your existing NAS → B2 backup, place this pair **before** the NAS → B2 pair in `backups.sync`, with its destination inside the NAS tree already backed up. Pairs run sequentially in configuration order; a failed pair is reported, and later pairs still run against the data available on the NAS.
 
+#### PostgreSQL backups
+
+Add one job per database. The example uses the `remote-server` SSH endpoint above and the NAS → B2 sync in `config.example.toml`.
+
+```toml
+[[backups.postgres]]
+  name = "studio"
+  ssh_endpoint = "remote-server"
+  database = "studio"
+  user = "postgres"
+  container = "studio-db"
+  output = "nas:unifi-nas://Common_Drive/postgres"
+  restore_image = "postgres:16"
+  check_sql = "SELECT EXISTS (SELECT 1 FROM public.projects)"
+  interval = "PT6H"
+  restore_interval = "P7D"
+```
+
+- The SSH user needs command access. With `container`, Bungalo runs the dump tools via `docker exec` on that host. Omit it to use the host's PostgreSQL clients. The database user needs permission to dump the entire database and read cluster globals. Configure noninteractive authentication there, for example with a private `.pgpass` file.
+- Each job writes to its own subfolder, here `Common_Drive/postgres/studio`. Keep this outside the destination of any incoming sync. At least one NAS → B2 pair must cover the folder. Limit NAS access and set `encrypt_key` on each B2 endpoint before uploading sensitive data. Keep a separate safe copy of the key.
+- Use a trusted PostgreSQL image with the source major version, extensions and locales. Choose a query that checks your application's data and returns a single PostgreSQL boolean. The example expects at least one project.
+
+`bungalo run-all` starts a dump immediately and repeats every six hours by default. `bungalo postgres-backup` runs the dump and monitoring service alone. Keep `remote-backup` running separately in that case so the NAS files reach B2. A successful NAS dump can precede the next offsite sync by hours.
+
+Bungalo stages a compressed `pg_dump -Fc` archive and exports cluster globals with `pg_dumpall`. Tablespace definitions go in a separate file so a drill can restore everything onto the container's default storage. Role passwords are omitted. Bungalo copies the three files to the NAS in one timestamped tar archive. Allow space for two copies of the dump on Bungalo plus a restored database in Docker. **Archives accumulate until you prune them.** Size storage for four full exports per day at the default interval. The B2 lifecycle for deleted versions leaves current files in place.
+
+The dashboard shows dump status and the latest complete archive on the NAS and each B2 mirror. Bungalo checks timestamps and sizes every 15 minutes or sooner for shorter intervals. It alerts in Slack after two dump intervals without a fresh archive, allowing one extra sync interval for B2. An empty folder gets one dump interval on startup plus the B2 allowance. After a file has been seen, disappearance triggers an alert on the next check.
+
+On the first fresh archive after startup and weekly thereafter, Bungalo downloads from each B2 mirror and restores the globals and database into a disposable container without network access or host mounts. Slack reports the duration and result. A failed check retries at the next poll. Keep existing backups until a drill succeeds. To run the local integration test with Docker and rclone, use `BUNGALO_TEST_POSTGRES=1 uv run pytest bungalo/__tests__/backups/test_postgres.py`.
+
+For manual recovery, retrieve and decrypt a trusted archive with rclone. Extract it into a private folder and connect to a **fresh isolated cluster** initialized with a unique bootstrap superuser.
+
+1. Run `psql -X -v ON_ERROR_STOP=1 -d postgres -f globals.sql`.
+2. To preserve external tablespaces, prepare their directories and run `psql -X -v ON_ERROR_STOP=1 -d postgres -f tablespaces.sql`. With the original database name available, run `pg_restore --exit-on-error --create -d template1 database.dump`.
+3. Alternatively, to use default storage as in the automated drill, skip step 2. Create an empty database and run `pg_restore --exit-on-error --no-tablespaces -d TARGET database.dump`. This skips database-level settings and ownership, which you can reapply separately.
+4. Reset role passwords from your secret store and run the application check before switching clients. Each archive recovers one database as of its dump, without continuous WAL history.
+
 ### Authorized Keys
 
 The `SSHManager` manages a local bungalo ssh credential that we place into the bungalo owned folder at `~/.bungalo`.
