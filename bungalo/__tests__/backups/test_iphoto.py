@@ -92,7 +92,9 @@ async def test_login_does_not_block_dashboard(syncer: iPhotoSync) -> None:
         assert kwargs["password_provider"]() == syncer.password
         return SimpleNamespace(requires_2fa=False, requires_2sa=False)
 
-    with patch("bungalo.backups.iphoto.PyiCloudService", side_effect=login):
+    with patch(
+        "bungalo.backups.iphoto.PyiCloudService", autospec=True, side_effect=login
+    ):
         await syncer.icloud_login()
 
 
@@ -111,7 +113,9 @@ def test_interrupted_nas_copy_is_retried(syncer: iPhotoSync, tmp_path: Path) -> 
 
     with (
         patch(
-            "bungalo.backups.iphoto.download.download_media", side_effect=download
+            "bungalo.backups.iphoto.download.download_media",
+            autospec=True,
+            side_effect=download,
         ) as fetch,
         patch.object(syncer, "inject_exif"),
     ):
