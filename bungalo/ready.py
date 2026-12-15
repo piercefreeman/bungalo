@@ -9,11 +9,7 @@ from bungalo.plugins.registry import enabled_plugins
 def ready() -> bool:
     config = get_config()
     plugins = enabled_plugins(config)
-    required = {
-        service.container_name
-        for plugin in plugins
-        for service in (plugin.service, *plugin.companions)
-    }
+    required = {name for plugin in plugins for name in plugin.container_names(config)}
     running = subprocess.check_output(
         ["docker", "ps", "--format", "{{.Names}}"], text=True, timeout=10
     )

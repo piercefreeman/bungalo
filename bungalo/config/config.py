@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal, Sequence
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from bungalo.config.endpoints import B2Endpoint, EndpointBase, NASEndpoint, SFTPEndpoint
@@ -104,11 +104,47 @@ class PostgresBackup(BaseModel):
         return targets
 
 
+class BarmanBackup(BaseModel):
+    """One physical backup of an entire PostgreSQL primary."""
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    host: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9.:-]*$")
+    port: int = Field(default=5432, ge=1, le=65535)
+    user: str = Field(default="bungalo_backup", pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]*$")
+    password: SecretStr = Field(min_length=1)
+    major: int = Field(ge=15, le=19)
+    sslmode: Literal["require", "disable"] = "require"
+    interval: timedelta = Field(default=timedelta(days=1), ge=timedelta(minutes=1))
+    retention_days: int = Field(default=30, ge=1)
+    restore_interval: timedelta = Field(
+        default=timedelta(days=7), ge=timedelta(minutes=1)
+    )
+    database: str = Field(default="postgres", pattern=r"^[^=/\x00\r\n]+$")
+    check_user: str = Field(default="postgres", pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]*$")
+    check_sql: str = Field(min_length=1)
+    output: NASPath | None = None
+
+    @field_validator("password")
+    @classmethod
+    def _single_line(cls, value: SecretStr) -> SecretStr:
+        if any(c in value.get_secret_value() for c in "\r\n\x00"):
+            raise ValueError("Barman passwords must fit a single pgpass line")
+        return value
+
+
 class RemoteBackupConfig(BaseSettings):
     slack_channel: SlackChannel | None = None
     sync: list[SyncPair]
     interval: timedelta = timedelta(hours=6)
     postgres: list[PostgresBackup] = Field(default_factory=list)
+    barman: list[BarmanBackup] = Field(default_factory=list)
+
+    @field_validator("barman")
+    @classmethod
+    def _distinct_catalogs(cls, jobs: list[BarmanBackup]) -> list[BarmanBackup]:
+        if len({job.name for job in jobs}) != len(jobs):
+            raise ValueError("Barman job names must be unique")
+        return jobs
 
 
 class MediaServerMount(BaseModel):
@@ -281,6 +317,20 @@ class WorkerConfig(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_postgres(self):
+        for cluster in self.backups.barman:
+            output = cluster.output
+            if output is None:
+                continue
+            folder = PurePosixPath(output.full_path) / f"barman-{cluster.name}"
+            if folder.is_absolute() or ".." in folder.parts:
+                raise ValueError("Barman output must stay within the NAS share")
+            for pair in self.backups.sync:
+                if (
+                    isinstance(pair.dst, NASPath)
+                    and pair.dst.endpoint_nickname == output.endpoint_nickname
+                    and folder.is_relative_to(pair.dst.full_path)
+                ):
+                    raise ValueError("A sync destination could erase Barman exports")
         names = set()
         for job in self.backups.postgres:
             if job.name.casefold() in names:

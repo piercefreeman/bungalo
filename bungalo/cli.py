@@ -4,6 +4,7 @@ from tomllib import loads as toml_loads
 
 from click import group
 
+from bungalo.backups.barman import run_barman_backups
 from bungalo.backups.iphoto import run_iphoto_backup
 from bungalo.backups.postgres import run_postgres_backups
 from bungalo.backups.remote import run_remote_backup
@@ -62,6 +63,13 @@ async def remote_backup():
 async def postgres_backup():
     """Schedule PostgreSQL dumps and restore checks against the B2 mirrors."""
     await run_postgres_backups(get_config())
+
+
+@cli.command()
+@async_to_sync
+async def barman_backup():
+    """Stream WAL and manage physical PostgreSQL backups on Bungalo."""
+    await run_barman_backups(get_config())
 
 
 @cli.command()

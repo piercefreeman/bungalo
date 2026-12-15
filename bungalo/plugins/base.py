@@ -34,6 +34,9 @@ class Plugin(ABC):
     companions: tuple[Service, ...] = ()
     helpers: Callable[[BungaloConfig], Helpers] = lambda _: ()
 
+    def container_names(self, config: BungaloConfig) -> Iterable[str]:
+        return (s.container_name for s in (self.service, *self.companions))
+
     @abstractmethod
     def bind(self, config: BungaloConfig) -> Start:
         """Prepare shared resources once and return the restartable entrypoint."""

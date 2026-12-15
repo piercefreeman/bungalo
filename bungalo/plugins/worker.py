@@ -65,7 +65,10 @@ def worker_config(config: BungaloConfig, directory: Path, uid: int) -> WorkerCon
         b2=[e for e in config.endpoints.b2 if used_for_backup(e)], nas=[], sftp=[]
     )
     for nas in config.endpoints.nas:
-        if used_for_backup(nas):
+        if used_for_backup(nas) or any(
+            job.output and nas.validate_path(job.output)
+            for job in config.backups.barman
+        ):
             endpoints.nas.append(nas)
         elif config.iphoto and nas.validate_path(config.iphoto.output):
             # The launcher mounts this destination. Only rclone needs NAS credentials.
@@ -91,7 +94,8 @@ def worker_config(config: BungaloConfig, directory: Path, uid: int) -> WorkerCon
 
     return WorkerConfig(
         slack=notification_slack(config.slack),
-        backups=config.backups,
+        # Only the Barman integration needs the primary's replication credentials.
+        backups=config.backups.model_copy(update={"barman": []}),
         iphoto=config.iphoto,
         media_ingest=ingest,
         endpoints=endpoints,

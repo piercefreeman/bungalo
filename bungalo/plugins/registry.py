@@ -1,13 +1,14 @@
 """The fixed set of trusted plugins shared by startup, children and readiness."""
 
 from bungalo.config import BungaloConfig
-from bungalo.plugins import home_assistant, jellyfin, power, ups, web, worker
+from bungalo.plugins import barman, home_assistant, jellyfin, power, ups, web, worker
 from bungalo.plugins.base import Plugin, Workload
 
 PLUGINS = (
     power.PLUGIN,
     ups.PLUGIN,
     worker.PLUGIN,
+    barman.PLUGIN,
     web.PLUGIN,
     jellyfin.PLUGIN,
     home_assistant.PLUGIN,
