@@ -12,7 +12,7 @@ from bungalo.config.config import BungaloConfig, SyncPair
 from bungalo.config.paths import B2Path, FileLocation, FilePath, NASPath, SFTPPath
 from bungalo.constants import DEFAULT_RCLONE_CONFIG_FILE
 from bungalo.logger import CONSOLE, LOGGER
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 SERVICE_NAME = "remote_validation"
 SAMPLE_COUNT = 25
@@ -247,16 +247,14 @@ async def main(config: BungaloConfig) -> None:
             )
 
             summary_lines = [
-                "🚨 Remote backup validation failed.",
-                f"Checked {total_checked} files across {len(sync_pairs)} backups.",
-                "Issues:",
+                f"Checked {total_checked:,} files across {len(sync_pairs)} backups.",
             ]
             for line in all_errors[:10]:
                 summary_lines.append(f"• {line}")
             if len(all_errors) > 10:
                 summary_lines.append(f"...and {len(all_errors) - 10} more.")
 
-            message = "\n".join(summary_lines)
+            message = notice("Backup verification", "Failed", "\n".join(summary_lines))
             await slack_client.create_status(message)
             CONSOLE.print(message)
         else:

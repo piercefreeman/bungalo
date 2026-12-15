@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest_asyncio
 
 from bungalo.plugins import bungalo_automations as plugin
+from bungalo.plugins.bungalo_automations import state
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 DOOR = "lock.front_door_lock"
@@ -18,7 +19,9 @@ async def door(monkeypatch, request):
     """Drive the installed rule with synthetic events and a controllable clock."""
     now = START
     current = None
-    initial, override = getattr(request, "param", (None, "#doors"))
+    initial, override, light = getattr(
+        request, "param", (None, "#doors", "light.reading_lamp")
+    )
     if initial:
         current = SimpleNamespace(state=initial, last_changed=START)
 
@@ -73,12 +76,29 @@ async def door(monkeypatch, request):
         "AsyncWebClient",
         Mock(return_value=SimpleNamespace(chat_postMessage=post)),
     )
-    fake = SimpleNamespace(states=SimpleNamespace(get=lambda entity: current))
+    command = AsyncMock()
+    sleep = AsyncMock()
+    monkeypatch.setattr(state, "asyncio", SimpleNamespace(sleep=sleep))
+    fake = SimpleNamespace(
+        states=SimpleNamespace(get=lambda entity: current),
+        services=SimpleNamespace(async_call=command),
+    )
     monkeypatch.setenv("BUNGALO_SLACK_CHANNEL", "#home")
     settings: dict[str, object] = {"bot_token": "stub"}
+    options = {}
     if override:
-        settings["front_door"] = {"slack_channel": override}
+        options["slack_channel"] = override
+    if light:
+        options["signal_light"] = light
+    if options:
+        settings["front_door"] = options
     assert await plugin.async_setup(fake, {plugin.DOMAIN: settings})
     return SimpleNamespace(
-        change=change, advance=advance, post=post, timers=timers, start=START
+        change=change,
+        advance=advance,
+        post=post,
+        timers=timers,
+        start=START,
+        command=command,
+        sleep=sleep,
     )

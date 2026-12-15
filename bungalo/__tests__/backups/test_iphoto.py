@@ -137,6 +137,7 @@ async def test_two_factor_requests_device_prompt(syncer: iPhotoSync) -> None:
     client.trigger_push_notification.return_value = True
     client.validate_2fa_code.return_value = True
     task = AsyncMock()
+    task.url = "http://dashboard.test/tasks/one"
     task.wait.return_value = "123456"
     with patch("bungalo.backups.iphoto.AppManager.get") as manager:
         manager.return_value.create_task = AsyncMock(return_value=task)

@@ -10,7 +10,7 @@ from bungalo.config import BungaloConfig
 from bungalo.config.config import MediaServerConfig
 from bungalo.config.endpoints import NASEndpoint
 from bungalo.logger import CONSOLE
-from bungalo.slack import SlackClient
+from bungalo.slack import SlackClient, notice
 
 JELLYFIN_IMAGE = "jellyfin/jellyfin:latest"
 CONTAINER_NAME = "bungalo-jellyfin"
@@ -347,7 +347,9 @@ async def main(config: BungaloConfig) -> None:
             if config.root.self_ip
             else "http://127.0.0.1:8096"
         )
-        await slack_client.create_status(f"Jellyfin is now running → {jellyfin_host}")
+        await slack_client.create_status(
+            notice("Jellyfin", "Starting", url=jellyfin_host)
+        )
         returncode = await process.wait()
 
         if returncode:
