@@ -314,11 +314,7 @@ async def main(config: BungaloConfig) -> None:
         CONSOLE.print("iPhoto backup not configured, skipping")
         return
 
-    slack_client = SlackClient(
-        app_token=config.slack.app_token,
-        bot_token=config.slack.bot_token,
-        channel_id=config.slack.channel,
-    )
+    slack_client = SlackClient.from_config(config.slack, config.iphoto.slack_channel)
 
     endpoint = next(
         (

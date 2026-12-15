@@ -1,4 +1,6 @@
 from datetime import timedelta
+from pathlib import Path
+from tomllib import loads
 from typing import Any
 
 import pytest
@@ -399,3 +401,19 @@ def test_transcode_without_a_list_applies_to_every_volume() -> None:
 def test_transcode_volumes_must_be_scanned(volumes: list[str]) -> None:
     with pytest.raises(ValidationError):
         _media_ingest(volumes)
+
+
+def test_example_keeps_service_notification_channels_independent():
+    path = Path(__file__).parents[3] / "config.example.toml"
+    config = BungaloConfig.model_validate(loads(path.read_text()))
+    assert config.slack.channel == "#home"
+    assert config.backups.slack_channel == "#backups"
+    assert config.iphoto and config.iphoto.slack_channel == "#backups"
+    assert config.home_assistant.slack_channel is None
+    assert config.nut.slack_channel is None
+
+
+@pytest.mark.parametrize("value", ["", "#", "#wrong channel", "backups"])
+def test_invalid_backup_channel(value):
+    with pytest.raises(ValidationError, match="slack_channel"):
+        RemoteBackupConfig(sync=[], slack_channel=value)

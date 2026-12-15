@@ -1,6 +1,6 @@
 import re
 from datetime import timedelta
-from typing import Literal, Sequence
+from typing import Annotated, Literal, Sequence
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -8,6 +8,8 @@ from pydantic_settings import BaseSettings
 
 from bungalo.config.endpoints import B2Endpoint, EndpointBase, NASEndpoint, SFTPEndpoint
 from bungalo.config.paths import B2Path, FileLocation, NASPath, SFTPPath
+
+SlackChannel = Annotated[str, Field(pattern=r"^(#[^#\s]+|[CGD][A-Za-z0-9]{8,})$")]
 
 
 class RootConfig(BaseSettings):
@@ -25,6 +27,7 @@ class ManagedHardware(BaseSettings):
 
 
 class NutConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     shutdown_threshold: int = 20  # Shutdown when battery below 20%
     startup_threshold: int = 50  # Start back up when battery above 50%
     managed_hardware: list[ManagedHardware] = []
@@ -34,6 +37,7 @@ class NutConfig(BaseSettings):
 
 
 class iPhotoBackupConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     username: str
     password: str
     client_id: str | None = None
@@ -52,6 +56,7 @@ class SyncPair(BaseSettings):
 
 
 class RemoteBackupConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     sync: list[SyncPair]
     interval: timedelta = timedelta(hours=6)
 
@@ -72,6 +77,7 @@ class MediaServerMount(BaseModel):
 
 
 class MediaServerConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     plugin: Literal["jellyfin"]
     transcode: NASPath
     mounts: list[MediaServerMount] = Field(default_factory=list)
@@ -94,8 +100,10 @@ class MediaServerConfig(BaseSettings):
 
 
 class HomeAssistantConfig(BaseSettings):
+    slack_channel: SlackChannel | None = None
     enabled: bool = False
     port: int = 8123
+    python_automations: bool = False
 
 
 class MediaIngestTranscodeConfig(BaseModel):
@@ -127,6 +135,7 @@ class MediaIngestTranscodeConfig(BaseModel):
 
 
 class MediaIngestConfig(BaseModel):
+    slack_channel: SlackChannel | None = None
     ssh_endpoint: str
     """Nickname of the [[endpoints.sftp]] entry for the Mac holding the footage."""
 
@@ -201,27 +210,7 @@ class EndpointConfig(BaseSettings):
 class SlackConfig(BaseSettings):
     app_token: str
     bot_token: str
-    channel: str
-
-    @field_validator("channel")
-    @classmethod
-    def validate_channel_format(cls, channel: str) -> str:
-        # Check for hashtag prefix
-        if channel.startswith("#"):
-            return channel
-
-        # Check for Slack conversation ID format
-        if (
-            len(channel) >= 9
-            and channel[0] in ["C", "G", "D"]
-            and channel[1:].isalnum()
-        ):
-            return channel
-
-        raise ValueError(
-            "Channel must either start with '#' or be a valid Slack conversation ID "
-            "(starting with C, G, or D followed by alphanumeric characters)"
-        )
+    channel: SlackChannel
 
 
 class BungaloConfig(BaseSettings):
