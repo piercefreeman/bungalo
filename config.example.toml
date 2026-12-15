@@ -70,6 +70,24 @@ self_ip = "100.64.0.10"
 #   interval = "PT6H"
 #   restore_interval = "P7D"
 
+# Optional physical backups. This is one job per PostgreSQL cluster.
+# [[backups.barman]]
+#   name = "production"
+#   host = "db.example.ts.net"
+#   port = 5432
+#   major = 16
+#   user = "bungalo_backup"
+#   password = "replace-with-the-dedicated-role-password"
+#   sslmode = "require"
+#   database = "studio"
+#   check_user = "postgres" # Existing role in the restored cluster
+#   check_sql = "SELECT EXISTS (SELECT 1 FROM public.projects)"
+#   interval = "P1D"
+#   retention_days = 30
+#   restore_interval = "P7D"
+#   # Optional verified recovery exports. Secure the share and encrypt B2 first.
+#   output = "nas:unifi-nas://Common_Drive/postgres"
+
 [iphoto]
   slack_channel = "#backups"
   username = "your_username"

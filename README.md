@@ -114,6 +114,60 @@ For manual recovery, retrieve and decrypt a trusted archive with rclone. Extract
 3. Alternatively, to use default storage as in the automated drill, skip step 2. Create an empty database and run `pg_restore --exit-on-error --no-tablespaces -d TARGET database.dump`. This skips database-level settings and ownership, which you can reapply separately.
 4. Reset role passwords from your secret store and run the application check before switching clients. Each archive recovers one database as of its dump, without continuous WAL history.
 
+#### Continuous PostgreSQL backups with Barman
+
+Use one `[[backups.barman]]` entry per PostgreSQL cluster. Bungalo runs Barman, `pg_basebackup` and `pg_receivewal` together in a local container. It connects to the primary using PostgreSQL's streaming protocol. The primary needs no SSH access, backup agent, cloud credentials or `archive_command`. Keep logical dumps for single-table recovery. Physical backups cover the entire cluster and require a compatible PostgreSQL major version and architecture.
+
+**Prepare the primary**
+
+1. Use a private, authenticated network such as Tailscale. Permit only Bungalo's address to connect to the PostgreSQL port. Configure `wal_level = replica` or higher and leave capacity for the receiver and base backups in `max_wal_senders` and `max_replication_slots`. Keep `full_page_writes` enabled. Exclude Bungalo from `synchronous_standby_names`, including wildcard matches.
+2. Set a positive `max_slot_wal_keep_size`. Measure peak WAL bytes per hour, multiply by the hours of disconnection to cover, and leave disk headroom for checkpoints, bursts and other WAL users. This setting applies to **all** slots and is enforced at checkpoints. Review existing replicas first. Bungalo refuses to create a slot with unlimited retention.
+3. As an administrator in the `postgres` database, create a dedicated role. Protect it like a full database backup. Use the interactive `psql` password prompt and store the same password in Bungalo's private config.
+
+```sql
+CREATE ROLE bungalo_backup LOGIN REPLICATION;
+GRANT pg_monitor TO bungalo_backup;
+GRANT EXECUTE ON FUNCTION pg_control_system(), pg_switch_wal(),
+  pg_backup_start(text, boolean), pg_backup_stop(boolean),
+  pg_create_restore_point(text) TO bungalo_backup;
+\password bungalo_backup
+```
+
+4. Allow both a control connection and physical replication in `pg_hba.conf`. Replace the example address with Bungalo's private IP and reload PostgreSQL. Restart when required by changed server settings.
+
+```text
+hostssl postgres    bungalo_backup 100.64.0.10/32 scram-sha-256
+hostssl replication bungalo_backup 100.64.0.10/32 scram-sha-256
+```
+
+**Configure Bungalo**
+
+Copy the commented Barman block from `config.example.toml` into `~/.bungalo/config.toml` (mode 600). Match `major` to the primary. The default `sslmode = "require"` requires encryption. Use the private network to authenticate the host. Only use `disable` on an authenticated, encrypted tunnel with corresponding HBA rules. Choose a `check_user` with login and read access in the recovered `database`. This role defaults to `postgres`. The isolated drill runs `check_sql` as this role and expects a single boolean true.
+
+Run `bungalo barman-backup` alone or use `bungalo run-all`. First start builds a local image from the matching Debian PostgreSQL image and Barman 3.21.0. The receiver and its Docker volume are both named `bungalo-barman-<name>`. Preserve Bungalo's `/var/lib/docker` mount across upgrades.
+
+**Monitor streaming and backups**
+
+- Barman streams asynchronously. Defaults are a daily full backup starting when streaming is ready, a 30-day recovery window and at least two base backups.
+- Bungalo checks every minute. The dashboard and backup Slack channel report disconnects, lag over 16 MiB, archiver errors, completed WAL waiting five minutes, overdue bases and failed jobs. An idle primary may keep a partial segment open.
+- Investigate alerts for under 25% remaining WAL allowance on the primary or under 10% free space on the catalog disk. Allow room for a full temporary restore and any export.
+
+**Handle interruptions and retire jobs**
+
+The example reserves physical slot `bungalo_production`. Keep names stable. Bungalo refuses to adopt a pre-existing slot with a new catalog.
+
+After an outage the receiver catches up with retained WAL. If the slot is missing or lost, Bungalo re-creates it, resets the receive position and requires a new complete base. **The gap cannot be replayed.** The new recovery window starts with the new base.
+
+When retiring a job, stop the receiver. Have the administrator verify slot ownership and remove the inactive slot.
+
+**Verify and recover**
+
+Initial and weekly drills verify the WAL range, restore in a container with a read-only catalog and no network, replay through the latest archived WAL and run the SQL check. An open segment can contain newer commits. The drill image must have the extensions and locales the source needs.
+
+- **Point-in-time recovery.** From the Bungalo container, inspect bases with `docker exec bungalo-barman-production barman -c /catalog/barman.conf list-backups primary`. Choose a base preceding the target. Restore to a fresh destination on separate storage using a timestamp with an explicit zone. Follow the [Barman recovery guide](https://docs.pgbarman.org/release/3.18.0/user_guide/recovery.html) for `restore --target-time`, tablespace mappings and promotion. Keep the cluster isolated until verified.
+- **Offsite copies.** Optional `output` publishes a compressed recovery directory to `<NAS folder>/barman-<name>` after each successful drill. Include it in an encrypted NAS → B2 sync. These are periodic snapshots. Continuous WAL history stays local. Restrict access because physical backups include password hashes. Prune old exports separately. Do not mirror the active Docker volume.
+- **NAS recovery.** Extract a trusted export as the PostgreSQL OS user into an empty `/tmp/recovery` on an isolated compatible system, preserving links. Staged WAL and tablespace mappings use that path. Start `/tmp/recovery/data` with network listeners and archiving disabled. Verify the application query before allowing clients.
+
 ### Authorized Keys
 
 The `SSHManager` manages a local bungalo ssh credential that we place into the bungalo owned folder at `~/.bungalo`.
