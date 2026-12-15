@@ -70,7 +70,6 @@ export interface TaskState {
   title: string;
   prompt: string;
   status: string;
-  value?: string | null;
   error?: string | null;
   metadata?: Record<string, unknown>;
   created_at: string;

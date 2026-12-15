@@ -100,7 +100,7 @@ class RCloneStatus(BaseModel):
     level: str
     msg: str
     time: datetime
-    stats: Stats
+    stats: Stats | None = None
 
 
 class RCloneSync:
@@ -245,8 +245,6 @@ class RCloneSync:
             "--stats",
             f"{self.progress_interval}s",  # emits one stats line every X seconds
             "--use-json-log",
-            "--log-format",
-            "time,level,msg",
             "--stats-log-level",
             "NOTICE",
             *self.custom_rclone_args,
@@ -256,36 +254,33 @@ class RCloneSync:
 
         async def _pipe_reader(name: str, stream: asyncio.StreamReader) -> None:
             async for line in stream:
-                raw_text = line.decode().rstrip()
-                LOGGER.info(f"{name}: {raw_text}")
-
-                # Try to validate the JSON so we can log more specific status updates
+                raw_text = line.decode(errors="replace").rstrip()
+                LOGGER.info("%s: %s", name, raw_text)
                 try:
                     status = RCloneStatus.model_validate_json(raw_text)
+                except ValidationError:
+                    LOGGER.warning("Invalid rclone progress record on %s", name)
+                    continue
+                try:
                     await self.slack_client.update_status(
                         update_status, f"[{status.time}] {status.msg}"
                     )
-                except ValidationError as e:
-                    LOGGER.error(f"Failed to parse rclone log line: {raw_text} {e}")
-                    await self.slack_client.update_status(
-                        update_status,
-                        f"Failed to parse rclone log line: {raw_text} {e}",
-                    )
+                except Exception:
+                    # Losing a notification must not leave a full pipe blocking rclone.
+                    LOGGER.exception("Could not publish rclone progress")
 
-        if not process.stdout or not process.stderr:
-            raise RuntimeError("rclone failed to start")
-
-        # Start readers immediately
-        readers = [
-            asyncio.create_task(_pipe_reader("STDOUT", process.stdout)),
-            asyncio.create_task(_pipe_reader("STDERR", process.stderr)),
-        ]
-
-        # Wait for rclone to exit
-        returncode = await process.wait()
-
-        # Make sure all remaining lines are consumed
-        await asyncio.gather(*readers, return_exceptions=True)
+        assert process.stdout is not None and process.stderr is not None
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(_pipe_reader("STDOUT", process.stdout))
+                tasks.create_task(_pipe_reader("STDERR", process.stderr))
+                returncode = await process.wait()
+        except BaseException:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+            raise
 
         if returncode:
             raise RuntimeError(f"rclone exited with code {returncode}")
