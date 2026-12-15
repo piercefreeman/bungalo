@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 
+# Home Assistant mounts this package under custom_components instead of bungalo.plugins.
 from .messages import notice
 from .state import StateAlert
 

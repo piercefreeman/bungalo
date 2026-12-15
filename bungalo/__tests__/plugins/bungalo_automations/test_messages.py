@@ -15,3 +15,6 @@ def test_invalid_link_does_not_create_slack_markup():
     assert notice("Service", "Starting", url="https://host|fake>") == (
         "*Service* · Starting"
     )
+    assert notice("Service", "Starting", "details", url="http://[broken") == (
+        "*Service* · Starting\ndetails"
+    )

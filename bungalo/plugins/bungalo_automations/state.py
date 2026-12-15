@@ -5,19 +5,25 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from aiohttp import ClientError
 from slack_sdk.errors import SlackClientError
 
 _LOGGER = logging.getLogger(__name__)
+LightService = Literal["turn_on", "turn_off"]
+_SIGNAL: tuple[LightService, ...] = (
+    "turn_on",
+    "turn_off",
+    "turn_on",
+    "turn_off",
+    "turn_on",
+)
 
 
 async def _signal_light(hass: Any, entity_id: str) -> None:
     """Send two slow pulses, finishing on without setting a brightness level."""
-    for index, service in enumerate(
-        ("turn_on", "turn_off", "turn_on", "turn_off", "turn_on")
-    ):
+    for index, service in enumerate(_SIGNAL):
         if index:
             await asyncio.sleep(1)
         try:
