@@ -4,7 +4,20 @@
 
 The SSH client now requires verified device keys in `~/.bungalo/ssh/ups-known_hosts` on the Docker host. Use OpenSSH known_hosts format, one entry per device address, matching `nut.managed_hardware.local_ip`. Copy entries from an already verified connection or compare the fingerprints with the appliance console. Use mode 700 for the directory and 600 for the file. A missing or changed key fails closed. Confirm that every client passes its health check before relying on shutdown automation.
 
-## Give one driver access to one UPS
+## Bundled USB driver
+
+By default the launcher finds exactly one CyberPower 0764:0601 device and maps just that node read/write into `bungalo-ups`. Both `usbhid-ups` and `upsd` run as the unprivileged `nut` user. Only loopback inside that container accepts NUT connections. A failed driver or lost telemetry causes the launcher to look up the current bus and device numbers again. The driver needs group write access on the device. Prefer the udev rule below so the supplementary device group is dedicated to NUT.
+
+The UPS process can send only a fixed operation and device index to `bungalo-power`. It cannot read the SSH key. The helper still has all authority the appliances grant the key. A separate recovery login and appliance-enforced restrictions are important. This monitors and shuts down configured appliances. It does not power off the Docker host. No Wake-on-LAN targets are configured by the bundled `ManagedHardware` model.
+
+Check the voltage source and battery charge without exercising shutdown.
+
+```bash
+docker exec bungalo docker exec bungalo-ups upsc ups@localhost ups.status
+docker exec bungalo docker exec bungalo-ups upsc ups@localhost battery.charge
+```
+
+## Optional host NUT driver
 
 Use the host’s NUT service to run `usbhid-ups` as the dedicated `nut` user. Confirm the hardware IDs with `lsusb`. For the CyberPower 0764:0601, check the packaged udev rules first. If needed, install this rule in `/etc/udev/rules.d/70-bungalo-ups.rules` on the host.
 
@@ -12,7 +25,7 @@ Use the host’s NUT service to run `usbhid-ups` as the dedicated `nut` user. Co
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0764", ATTR{idProduct}=="0601", GROUP="nut", MODE="0660"
 ```
 
-Add the serial number match if more than one identical unit is present. The bus and device numbers can change after a reconnect. No application account needs membership in the root group.
+Add the serial number match if more than one identical unit is present. The bus and device numbers can change after a reconnect. With this rule in effect no application account needs the root group.
 
 Configure the host's `ups.conf` entry as follows.
 

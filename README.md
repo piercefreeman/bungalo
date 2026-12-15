@@ -213,7 +213,7 @@ Enable Home Assistant by setting `enabled = true` in your config:
 
 Bungalo launches Home Assistant Core and [Matter Server](https://github.com/matter-js/python-matter-server) with host networking. Matter Server accepts connections only over IPv4 and IPv6 loopback. Set Home Assistant's Matter URL to `ws://localhost:5580/ws`.
 
-Home Assistant receives a filtered D-Bus socket for BlueZ when the host provides its system bus. It runs without privileged mode or network administration capability. [Bluetooth adapter management and recovery are limited](https://www.home-assistant.io/integrations/bluetooth/).
+Home Assistant receives a filtered D-Bus socket for BlueZ when the host provides its system bus. It runs without privileged mode or raw packet access. Passive DHCP discovery is unavailable. [Bluetooth adapter management and recovery are limited](https://www.home-assistant.io/integrations/bluetooth/).
 
 Each Bungalo release pins both images so restarts keep the same versions. To upgrade either image, update its version tag and multi-platform digest in [home_assistant.py](bungalo/plugins/home_assistant.py), then release and deploy Bungalo. Back up both `~/.bungalo/home_assistant/config/` and `~/.bungalo/home_assistant/matter/` before deploying to preserve the configuration and Matter pairings.
 
@@ -304,7 +304,7 @@ Only the outer launcher is privileged. It manages a private Docker daemon, the C
 
 These workloads run as non-root users with read-only root filesystems, all capabilities dropped and no Docker socket. The launcher stages private configuration in memory. During migration the worker takes ownership of the regular files in its cookie and ingest directories as UID 1000. Back up these directories first. The supervisor retries failed workloads independently. A supervisor or daemon failure restarts the outer container under the Docker restart policy.
 
-Home Assistant, Matter and Jellyfin remain separate host-networked containers. None runs privileged. The dashboard allowlist covers only the Bungalo dashboard and API.
+Home Assistant, Matter and Jellyfin remain separate host-networked containers. None runs privileged. The dashboard allowlist covers only the Bungalo dashboard and API. The worker, UPS and power helper share an outbound bridge with inter-container traffic disabled. Application startup reuses the host Docker bridge when present and places these workloads on a separate subnet.
 
 ### Upgrade checks
 
