@@ -114,6 +114,27 @@ def test_secrets_and_mounts(tmp_path, configured, monkeypatch):
             assert not any("power" in v for v in args)
 
 
+def test_worker_matches_endpoint_type_and_nickname(tmp_path, configured: BungaloConfig):
+    # Only the NAS named disk and the SFTP server named backup are used.
+    configured.endpoints.b2.append(
+        B2Endpoint(
+            nickname="disk", key_id="unused", application_key=SecretStr("unrelated")
+        )
+    )
+    unused = configured.endpoints.sftp[0].model_copy()
+    unused.nickname = "disk"
+    configured.endpoints.sftp.append(unused)
+    configured.endpoints.nas[1].nickname = "backup"
+
+    directory = tmp_path / "worker"
+    worker = launcher.worker_config(configured, directory, os.getuid())
+    assert not worker.endpoints.b2
+    assert [e.nickname for e in worker.endpoints.nas] == ["disk"]
+    assert [e.nickname for e in worker.endpoints.sftp] == ["backup"]
+    assert not (directory / "sftp-1-key_file").exists()
+    assert not (directory / "sftp-1-known_hosts_file").exists()
+
+
 def test_worker_private_config_round_trip(tmp_path, configured: BungaloConfig):
     configured.endpoints.b2.append(
         B2Endpoint(

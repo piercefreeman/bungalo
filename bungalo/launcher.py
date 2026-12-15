@@ -21,7 +21,7 @@ from bungalo.config.config import (
     UpsConfig,
     WorkerConfig,
 )
-from bungalo.config.endpoints import PRIVATE_WORKER_FILE
+from bungalo.config.endpoints import PRIVATE_WORKER_FILE, EndpointBase
 from bungalo.constants import Role, Service
 from bungalo.logger import LOGGER
 from bungalo.plugins import home_assistant, jellyfin
@@ -51,29 +51,29 @@ def stage_sftp_file(path: str, name: str, directory: Path, uid: int) -> str:
 
 
 def worker_config(config: BungaloConfig, directory: Path, uid: int) -> WorkerConfig:
-    used = {
-        loc.endpoint_nickname
-        for pair in config.backups.sync
-        for loc in (pair.src, pair.dst)
-    }
+    def used_for_backup(endpoint: EndpointBase) -> bool:
+        return any(
+            endpoint.validate_path(location)
+            for pair in config.backups.sync
+            for location in (pair.src, pair.dst)
+        )
+
     ingest = config.media_ingest.model_copy(deep=True) if config.media_ingest else None
-    if ingest:
-        used.add(ingest.ssh_endpoint)
-        if transcode := ingest.transcode:
-            template = (
-                Path(transcode.template).expanduser().relative_to(DATA / "media_ingest")
-            )
-            if ".." in template.parts:
-                raise ValueError("Invalid transcode template")
-            transcode.template = str(Path("/state/media_ingest") / template)
+    if ingest and (transcode := ingest.transcode):
+        template = (
+            Path(transcode.template).expanduser().relative_to(DATA / "media_ingest")
+        )
+        if ".." in template.parts:
+            raise ValueError("Invalid transcode template")
+        transcode.template = str(Path("/state/media_ingest") / template)
 
     endpoints = EndpointConfig(
-        b2=[e for e in config.endpoints.b2 if e.nickname in used], nas=[], sftp=[]
+        b2=[e for e in config.endpoints.b2 if used_for_backup(e)], nas=[], sftp=[]
     )
     for nas in config.endpoints.nas:
-        if nas.nickname in used:
+        if used_for_backup(nas):
             endpoints.nas.append(nas)
-        elif config.iphoto and nas.nickname == config.iphoto.output.endpoint_nickname:
+        elif config.iphoto and nas.validate_path(config.iphoto.output):
             # The launcher mounts this destination. Only rclone needs NAS credentials.
             photos = nas.model_copy()
             photos.password = SecretStr("")
@@ -81,7 +81,9 @@ def worker_config(config: BungaloConfig, directory: Path, uid: int) -> WorkerCon
             endpoints.nas.append(photos)
 
     for i, sftp in enumerate(config.endpoints.sftp):
-        if sftp.nickname not in used:
+        if not used_for_backup(sftp) and not (
+            ingest and sftp.nickname == ingest.ssh_endpoint
+        ):
             continue
         endpoint = sftp.model_copy()
         endpoint.key_file = stage_sftp_file(
