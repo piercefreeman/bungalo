@@ -1,7 +1,6 @@
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import ValidationError
 
 from bungalo.config.config import RemoteBackupConfig, SlackConfig
 from bungalo.slack import SlackClient
@@ -59,9 +58,3 @@ async def test_missing_backup_channel_does_not_abort_or_post_to_general():
     api.chat_postMessage.return_value = {"ts": "42.0"}
     assert not (await client.create_status("Synced")).command_errored
     assert api.chat_postMessage.await_args.kwargs["channel"] == "C00000004"
-
-
-@pytest.mark.parametrize("value", ["", "#", "#wrong channel", "backups"])
-def test_invalid_backup_channel(value):
-    with pytest.raises(ValidationError, match="slack_channel"):
-        RemoteBackupConfig(sync=[], slack_channel=value)

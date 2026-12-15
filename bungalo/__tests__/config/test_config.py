@@ -411,3 +411,9 @@ def test_example_keeps_service_notification_channels_independent():
     assert config.iphoto and config.iphoto.slack_channel == "#backups"
     assert config.home_assistant.slack_channel is None
     assert config.nut.slack_channel is None
+
+
+@pytest.mark.parametrize("value", ["", "#", "#wrong channel", "backups"])
+def test_invalid_backup_channel(value):
+    with pytest.raises(ValidationError, match="slack_channel"):
+        RemoteBackupConfig(sync=[], slack_channel=value)

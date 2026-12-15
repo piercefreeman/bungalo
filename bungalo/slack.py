@@ -97,6 +97,7 @@ class SlackClient:
     def from_config(
         cls, config: SlackConfig, channel: str | None = None
     ) -> "SlackClient":
+        """Use the sender's channel when set, otherwise inherit the app default."""
         return cls(
             app_token=config.app_token,
             bot_token=config.bot_token,

@@ -232,7 +232,7 @@ The bundled automations reference a placeholder `light.bedroom` entity. You'll n
 
 #### Python automations
 
-The [front-door rule](bungalo/plugins/bungalo_automations/front_door.py) posts once when `lock.front_door_lock` has continuously reported `unlocked` for five minutes. A different state, including `unavailable`, cancels the timer. Battery updates leave it running. The rule never operates the lock. After a restart, timing starts from the state Home Assistant can observe.
+The front-door rule posts once when `lock.front_door_lock` has continuously reported `unlocked` for five minutes. A different state, including `unavailable`, cancels the timer. Battery updates leave it running. The rule never operates the lock. After a restart, timing starts from the state Home Assistant can observe.
 
 1. Set `python_automations = true` in `[home_assistant]` in Bungalo's TOML. This mounts the bundled component read-only at `/config/custom_components/bungalo_automations`.
 2. In Home Assistant's `secrets.yaml`, set `bungalo_slack_bot_token` to the existing bot token. Restrict access to this file and its backups.
@@ -245,7 +245,7 @@ bungalo_automations:
     slack_channel: "#home"
 ```
 
-Omit the `front_door` block to inherit the Home Assistant channel. Each Python rule gets its own optional block. To add one, define another `StateAlert` alongside `front_door.py` and register it in [ALERTS](bungalo/plugins/bungalo_automations/__init__.py). Rebuild Bungalo to ship the rule.
+Omit the `front_door` block to inherit the Home Assistant channel. Each Python rule gets its own optional block. See [Adding a Python automation](docs/home-automations.md) for an example.
 
 #### Running Home Assistant separately
 

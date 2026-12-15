@@ -20,6 +20,11 @@ class StateAlert:
     message: str
 
     def install(self, hass: Any, notify: Callable[[str], Awaitable[None]]) -> None:
+        """Time the current state from last_changed and watch subsequent changes.
+
+        Leaving the target state cancels pending alerts. Retry failed posts after
+        a minute only while the same uninterrupted state is still current.
+        """
         # These helpers are provided by the Home Assistant container.
         from homeassistant.core import callback  # pyright: ignore[reportMissingImports]
         from homeassistant.helpers.event import (  # pyright: ignore[reportMissingImports]

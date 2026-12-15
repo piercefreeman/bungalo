@@ -16,6 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup(hass: Any, config: dict[str, Any]) -> bool:
+    """Validate every destination before registering any state listeners."""
     from homeassistant.helpers.aiohttp_client import (  # pyright: ignore[reportMissingImports]
         async_get_clientsession,
     )
