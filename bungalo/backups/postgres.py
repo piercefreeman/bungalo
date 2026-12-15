@@ -265,7 +265,11 @@ async def _notify(slack: SlackClient, message: str) -> None:
 
 
 async def _backup_loop(
-    job: PostgresBackup, endpoint: SFTPEndpoint, config: Path, slack: SlackClient
+    job: PostgresBackup,
+    endpoint: SFTPEndpoint,
+    config: Path,
+    slack: SlackClient,
+    slots: asyncio.Semaphore,
 ) -> None:
     manager = AppManager.get()
     service = f"postgres_dump_{job.name}"
@@ -275,7 +279,8 @@ async def _backup_loop(
             service, state="running", detail="Dumping PostgreSQL"
         )
         try:
-            detail = await backup(job, endpoint, config)
+            async with slots:
+                detail = await backup(job, endpoint, config)
             state = "idle"
         except Exception as exc:
             detail = f"Backup failed. {exc or type(exc).__name__}"
@@ -298,6 +303,7 @@ async def _monitor(
     folder: str,
     config: Path,
     slack: SlackClient,
+    slots: asyncio.Semaphore,
     *,
     sync_interval: timedelta | None = None,
 ) -> None:
@@ -313,7 +319,8 @@ async def _monitor(
         problem = None
         restored = None
         try:
-            current = await latest(folder, config)
+            async with slots:
+                current = await latest(folder, config)
             if current is None:
                 if utcnow() >= first_due:
                     raise RuntimeError("No complete backup found")
@@ -331,8 +338,9 @@ async def _monitor(
                     await manager.update_service(
                         service, state="running", detail=f"Restoring {filename}"
                     )
-                    started = time.monotonic()
-                    await restore(job, f"{folder}/{filename}", config)
+                    async with slots:
+                        started = time.monotonic()
+                        await restore(job, f"{folder}/{filename}", config)
                     last_restore = utcnow()
                     restored = f"Restored {filename} and passed SQL checks in {time.monotonic() - started:.1f}s"
         except Exception as exc:
@@ -367,17 +375,24 @@ async def run_postgres_backups(config: WorkerConfig) -> None:
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "rclone.conf"
         await RCloneSync(path, endpoints, [], slack).write_config()
+        # All jobs start together and share the worker's tmpfs and process limit.
+        slots = asyncio.Semaphore(3)
         tasks = []
         for job in config.backups.postgres:
             endpoint = endpoints[job.ssh_endpoint]
             assert isinstance(endpoint, SFTPEndpoint)
             nas = f"{job.output.endpoint_nickname}:{job.folder}"
-            tasks.append(_backup_loop(job, endpoint, path, slack))
-            tasks.append(_monitor(job, nas, path, slack))
+            tasks.append(_backup_loop(job, endpoint, path, slack, slots))
+            tasks.append(_monitor(job, nas, path, slack, slots))
             for folder in job.mirrors(config.backups.sync):
                 tasks.append(
                     _monitor(
-                        job, folder, path, slack, sync_interval=config.backups.interval
+                        job,
+                        folder,
+                        path,
+                        slack,
+                        slots,
+                        sync_interval=config.backups.interval,
                     )
                 )
         await asyncio.gather(*tasks)

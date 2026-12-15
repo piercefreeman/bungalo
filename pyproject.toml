@@ -6,8 +6,9 @@ readme = "README.md"
 requires-python = ">=3.12,<3.16"
 dependencies = [
     "aiohttp>=3.11.18",
-    "asyncssh>=2.14.2",
+    "asyncssh>=2.24.0",
     "click>=8.1.8",
+    "cryptography>=47.0.0",  # ML-KEM key exchange for hybrid-only SSH servers
     "fastapi>=0.115.0",
     "httpx>=0.28.1",
     "icloudpd==1.36.2",

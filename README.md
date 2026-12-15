@@ -77,6 +77,8 @@ The third slash in `sftp:remote-server:///srv/data` makes `/srv/data` absolute. 
 
 Use a dedicated NAS destination: `sync` mirrors the source, including deleting destination files absent from the source. It does not preserve Unix ownership, permissions, or symlinks as a filesystem archive. This pair only writes to the NAS; it does not create a B2 backup. To include these files in your existing NAS → B2 backup, place this pair **before** the NAS → B2 pair in `backups.sync`, with its destination inside the NAS tree already backed up. Pairs run sequentially in configuration order; a failed pair is reported, and later pairs still run against the data available on the NAS.
 
+After verifying PostgreSQL restores from every mirror, set `exclude = ["/studio-db/postgres_data/**"]` on the corresponding SFTP sync pair. Use paths relative to the sync root. A leading slash anchors the pattern to that root. Both sync and validation skip the matched files. Existing copies remain at the destination. Bungalo rejects exclusions on NAS to B2 pairs that cover a PostgreSQL job.
+
 #### PostgreSQL backups
 
 Add one job per database. The example uses the `remote-server` SSH endpoint above and the NAS → B2 sync in `config.example.toml`.

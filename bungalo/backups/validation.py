@@ -89,8 +89,9 @@ def _sample_files(entries: list[RcloneFile], *, now: datetime) -> list[RcloneFil
 
 
 async def _sample_source_files(
-    location: FileLocation, *, config_path: Path, now: datetime
+    pair: SyncPair, *, config_path: Path, now: datetime
 ) -> list[RcloneFile]:
+    location = pair.src
     source = (
         location.full_path
         if isinstance(location, FilePath)
@@ -108,6 +109,7 @@ async def _sample_source_files(
             "--min-size",
             "1B",
             "--no-mimetype",
+            *pair.exclude_args,
         ],
     )
     return _sample_files(entries, now=now)
@@ -146,7 +148,7 @@ async def _validate_pair(
         return 0, []
 
     now = datetime.now(timezone.utc)
-    selected = await _sample_source_files(pair.src, config_path=config_path, now=now)
+    selected = await _sample_source_files(pair, config_path=config_path, now=now)
     if not selected:
         return 0, [
             f"{label}: no non-empty source files at least {MIN_EXPECTED_AGE} old were found"

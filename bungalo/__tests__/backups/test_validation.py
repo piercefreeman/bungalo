@@ -49,7 +49,11 @@ def test_source_filename_matches_destination_suffix(directory: str) -> None:
 @pytest.mark.asyncio
 async def test_sftp_to_nas_validation(tmp_path: Path) -> None:
     pair = SyncPair.model_validate(
-        {"src": "sftp:server:///srv/data", "dst": "nas:nas1://share/server"}
+        {
+            "src": "sftp:server:///srv/data",
+            "dst": "nas:nas1://share/server",
+            "exclude": ["/db/**"],
+        }
     )
     entry = {
         "Path": "nested/data.txt",
@@ -74,6 +78,7 @@ async def test_sftp_to_nas_validation(tmp_path: Path) -> None:
 
     assert list_files.call_args.args == ("server:/srv/data", config_path)
     assert "--max-age" not in list_files.call_args.kwargs["extra_args"]
+    assert "--exclude=/db/**" in list_files.call_args.kwargs["extra_args"]
     read_file.assert_awaited_once_with("nas1:share/server/nested/data.txt", config_path)
 
 
