@@ -342,7 +342,7 @@ def validate_endpoints(endpoints: Sequence[EndpointBase]) -> dict[str, EndpointB
     return endpoints_by_nickname
 
 
-async def main(config: BungaloConfig) -> None:
+async def run_remote_backup(config: BungaloConfig) -> None:
     endpoints_by_nickname = validate_endpoints(config.endpoints.get_all())
     sync_pairs = [SyncPair.model_validate(raw_pair) for raw_pair in config.backups.sync]
 

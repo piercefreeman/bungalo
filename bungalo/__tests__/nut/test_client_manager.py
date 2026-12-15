@@ -2,7 +2,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from bungalo.nut.client_manager import ClientMachine, ClientManager
+from bungalo.nut.client_manager import PROBE, SHUTDOWN, ClientMachine, ClientManager
 
 
 @pytest.mark.asyncio
@@ -44,3 +44,19 @@ async def test_wake_only_enabled_clients():
         await manager.wake_clients()
         send.assert_awaited_once()
         assert len(send.await_args_list[0].args[1]) == 102
+
+
+@pytest.mark.asyncio
+async def test_power_only_accepts_configured_operations():
+    client = ClientMachine("nas", "shutdown")
+    manager = ClientManager([client])
+    with patch.object(
+        manager, "_run", new_callable=AsyncMock, return_value=True
+    ) as run:
+        for invalid in (b"", b"\x00\x01", b"\x02\x00", b"\x01\x00extra"):
+            assert not await manager.handle_request(invalid)
+        run.assert_not_called()
+        assert await manager.handle_request(b"\x00\x00")
+        run.assert_awaited_with(client, PROBE)
+        assert await manager.handle_request(b"\x01\x00")
+        run.assert_awaited_with(client, SHUTDOWN)

@@ -163,30 +163,26 @@ class AppManager:
             state.updated_at = utcnow()
             LOGGER.info("Task %s marked completed", task_id)
 
-    async def submit_task_value(self, task_id: str, value: str) -> None:
+    async def submit_task_value(
+        self, task_id: str, value: str, *, icloud_only: bool = False
+    ) -> None:
         async with self._lock:
             future = self._task_waiters.get(task_id)
             state = self._tasks.get(task_id)
-            if not state or future is None:
+            if (
+                not state
+                or future is None
+                or future.done()
+                or (icloud_only and state.metadata.get("type") != "icloud_2fa")
+            ):
                 raise TaskNotFoundError(task_id)
 
             if state.status not in {"pending", "retry"}:
-                LOGGER.warning(
-                    "Received submission for task %s but status is %s",
-                    task_id,
-                    state.status,
-                )
-
+                raise TaskNotFoundError(task_id)
             state.status = "submitted"
             state.error = None
             state.updated_at = utcnow()
-
-        if not future.done():
             future.set_result(value)
-        else:
-            LOGGER.warning(
-                "Future for task %s already resolved before submission", task_id
-            )
 
     async def update_service(
         self,
@@ -248,7 +244,7 @@ class AppManager:
             last_run_at=utcnow(),
         )
 
-    async def get_state(self) -> dict[str, Any]:
+    async def get_state(self, *, metrics: bool = True) -> dict[str, Any]:
         async with self._lock:
             services = [service.to_dict() for service in self._services.values()]
             tasks = [
@@ -264,6 +260,8 @@ class AppManager:
                 "tasks": tasks,
             }
 
+        if not metrics:
+            return state
         try:
             state["system"] = await collect_system_metrics()
         except Exception as exc:  # pragma: no cover - defensive fallback

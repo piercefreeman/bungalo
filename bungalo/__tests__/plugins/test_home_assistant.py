@@ -29,6 +29,8 @@ async def test_matter_only_listens_on_loopback(tmp_path: Path) -> None:
     ):
         await _start_matter_server(tmp_path)
     args = start.call_args.args
+    assert "--cap-drop=NET_RAW" in args
+    assert "--privileged" not in args
     assert f"{tmp_path}:/data" in args
     assert args[args.index(MATTER_SERVER_IMAGE) + 1 :] == (
         "--storage-path",
@@ -63,6 +65,9 @@ def test_automations_are_opt_in_and_read_only(tmp_path: Path) -> None:
     assert not any("bungalo_automations" in arg or "SLACK" in arg for arg in command)
     enabled = HomeAssistantConfig(python_automations=True)
     command = _home_assistant_command(tmp_path, enabled, "#home")
+    assert "--cap-drop=NET_RAW" in command
+    assert "--privileged" not in command
+    assert "/run/dbus:/run/dbus:ro" not in command
     assert command[-1] == HOME_ASSISTANT_IMAGE
     assert "BUNGALO_SLACK_CHANNEL=#home" in command
     mount = next(arg for arg in command if ":/config/custom_components/" in arg)

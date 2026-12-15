@@ -12,7 +12,7 @@ from bungalo.config.endpoints import NASEndpoint
 from bungalo.logger import CONSOLE
 from bungalo.slack import SlackClient, notice
 
-JELLYFIN_IMAGE = "jellyfin/jellyfin:latest"
+JELLYFIN_IMAGE = "jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
 CONTAINER_NAME = "bungalo-jellyfin"
 ENV_PASSTHROUGH = ("JELLYFIN_UID", "JELLYFIN_GID")
 DOCKER_READY_TIMEOUT = 60  # seconds
@@ -157,7 +157,7 @@ def _build_env_args(media_config: MediaServerConfig) -> list[str]:
     return env_args
 
 
-async def main(config: BungaloConfig) -> None:
+async def run_jellyfin(config: BungaloConfig) -> None:
     """
     Launch the Jellyfin media server container after mounting configured NAS paths.
 
@@ -182,124 +182,11 @@ async def main(config: BungaloConfig) -> None:
     # Ensure Docker daemon is ready for Docker-in-Docker
     await _ensure_docker_ready()
 
-    nas_endpoints = _resolve_nas_endpoints(config)
-    config_dir, mount_root = _ensure_directories()
-
-    # Clean up any stale mounts from previous runs (similar to NUT PID cleanup)
-    _cleanup_stale_mounts(mount_root)
-
-    volume_args: list[str] = [
-        "-v",
-        f"{config_dir}:/config",
-    ]
-
-    with ExitStack() as stack:
-        transcode_endpoint = nas_endpoints.get(media_config.transcode.endpoint_nickname)
-        if not transcode_endpoint:
-            raise ValueError(
-                f"NAS endpoint '{media_config.transcode.endpoint_nickname}' "
-                "referenced by transcode path is not configured"
-            )
-
-        transcode_mount_point = mount_root / "transcode"
-        transcode_mount_point.mkdir(parents=True, exist_ok=True)
-
-        transcode_password = transcode_endpoint.password.get_secret_value()
-        transcode_mount = stack.enter_context(
-            mount_smb(
-                server=transcode_endpoint.ip_address,
-                share=media_config.transcode.drive_name,
-                username=transcode_endpoint.username,
-                password=transcode_password,
-                domain=transcode_endpoint.domain,
-                mount_point=transcode_mount_point,
-            )
+    stack = ExitStack()
+    try:
+        volume_args = await asyncio.to_thread(
+            _media_volumes, config, media_config, stack
         )
-
-        transcode_relative = media_config.transcode.path.strip("/")
-        transcode_local_path = (
-            transcode_mount / transcode_relative
-            if transcode_relative
-            else transcode_mount
-        )
-        transcode_local_path.mkdir(parents=True, exist_ok=True)
-
-        volume_args.extend(
-            [
-                "-v",
-                f"{transcode_local_path}:/cache",
-            ]
-        )
-
-        for mount in media_config.mounts:
-            endpoint = nas_endpoints.get(mount.path.endpoint_nickname)
-            if not endpoint:
-                raise ValueError(
-                    f"NAS endpoint '{mount.path.endpoint_nickname}' "
-                    "referenced by media server mount is not configured"
-                )
-
-            password = endpoint.password.get_secret_value()
-            mount_point = mount_root / mount.name
-            mount_point.mkdir(parents=True, exist_ok=True)
-
-            CONSOLE.print(
-                f"Mounting NAS share '{endpoint.nickname}:{mount.path.drive_name}' "
-                f"for media mount '{mount.name}'"
-            )
-            mounted_path = stack.enter_context(
-                mount_smb(
-                    server=endpoint.ip_address,
-                    share=mount.path.drive_name,
-                    username=endpoint.username,
-                    password=password,
-                    domain=endpoint.domain,
-                    mount_point=mount_point,
-                )
-            )
-
-            relative_path = mount.path.path.strip("/")
-            local_media_path = (
-                mounted_path / relative_path if relative_path else mounted_path
-            )
-            container_path = mount.container_path or f"/data/{mount.name}"
-
-            if not local_media_path.exists():
-                raise FileNotFoundError(
-                    f"Mounted path '{local_media_path}' does not exist for media mount '{mount.name}'"
-                )
-
-            preview_entries: list[str] = []
-            try:
-                for entry in local_media_path.iterdir():
-                    preview_entries.append(entry.name)
-                    if len(preview_entries) == 6:
-                        break
-            except PermissionError as exc:
-                CONSOLE.print(
-                    f"Warning: Unable to list contents of '{local_media_path}' ({exc}). "
-                    "Jellyfin mount may be empty inside the container."
-                )
-            else:
-                if not preview_entries:
-                    CONSOLE.print(
-                        f"Warning: Mounted path '{local_media_path}' appears empty. "
-                        "Double-check the NAS share and sub-path configuration."
-                    )
-                else:
-                    preview = ", ".join(preview_entries[:5])
-                    if len(preview_entries) > 5:
-                        preview += ", ..."
-                    CONSOLE.print(
-                        f"Mounted path '{local_media_path}' contains entries: {preview}"
-                    )
-
-            volume_spec = f"{local_media_path}:{container_path}:ro"
-            volume_args.extend(["-v", volume_spec])
-            CONSOLE.print(
-                f"Exposing '{local_media_path}' to Jellyfin at '{container_path}'"
-            )
-
         env_args = _build_env_args(media_config)
         docker_cmd = [
             "docker",
@@ -309,6 +196,8 @@ async def main(config: BungaloConfig) -> None:
             CONTAINER_NAME,
             "--network",
             "host",
+            "--security-opt=no-new-privileges",
+            "--cap-drop=NET_RAW",
             *env_args,
             *volume_args,
             JELLYFIN_IMAGE,
@@ -364,3 +253,127 @@ async def main(config: BungaloConfig) -> None:
             state="completed",
             detail="Jellyfin container stopped",
         )
+
+    finally:
+        await asyncio.to_thread(stack.close)
+
+
+def _media_volumes(
+    config: BungaloConfig, media_config: MediaServerConfig, stack: ExitStack
+) -> list[str]:
+    nas_endpoints = _resolve_nas_endpoints(config)
+    config_dir, mount_root = _ensure_directories()
+
+    # Clean up any stale mounts from previous runs (similar to NUT PID cleanup)
+    _cleanup_stale_mounts(mount_root)
+
+    volume_args: list[str] = [
+        "-v",
+        f"{config_dir}:/config",
+    ]
+
+    transcode_endpoint = nas_endpoints.get(media_config.transcode.endpoint_nickname)
+    if not transcode_endpoint:
+        raise ValueError(
+            f"NAS endpoint '{media_config.transcode.endpoint_nickname}' "
+            "referenced by transcode path is not configured"
+        )
+
+    transcode_mount_point = mount_root / "transcode"
+    transcode_mount_point.mkdir(parents=True, exist_ok=True)
+
+    transcode_password = transcode_endpoint.password.get_secret_value()
+    transcode_mount = stack.enter_context(
+        mount_smb(
+            server=transcode_endpoint.ip_address,
+            share=media_config.transcode.drive_name,
+            username=transcode_endpoint.username,
+            password=transcode_password,
+            domain=transcode_endpoint.domain,
+            mount_point=transcode_mount_point,
+        )
+    )
+
+    transcode_relative = media_config.transcode.path.strip("/")
+    transcode_local_path = (
+        transcode_mount / transcode_relative if transcode_relative else transcode_mount
+    )
+    transcode_local_path.mkdir(parents=True, exist_ok=True)
+
+    volume_args.extend(
+        [
+            "-v",
+            f"{transcode_local_path}:/cache",
+        ]
+    )
+
+    for mount in media_config.mounts:
+        endpoint = nas_endpoints.get(mount.path.endpoint_nickname)
+        if not endpoint:
+            raise ValueError(
+                f"NAS endpoint '{mount.path.endpoint_nickname}' "
+                "referenced by media server mount is not configured"
+            )
+
+        password = endpoint.password.get_secret_value()
+        mount_point = mount_root / mount.name
+        mount_point.mkdir(parents=True, exist_ok=True)
+
+        CONSOLE.print(
+            f"Mounting NAS share '{endpoint.nickname}:{mount.path.drive_name}' "
+            f"for media mount '{mount.name}'"
+        )
+        mounted_path = stack.enter_context(
+            mount_smb(
+                server=endpoint.ip_address,
+                share=mount.path.drive_name,
+                username=endpoint.username,
+                password=password,
+                domain=endpoint.domain,
+                mount_point=mount_point,
+            )
+        )
+
+        relative_path = mount.path.path.strip("/")
+        local_media_path = (
+            mounted_path / relative_path if relative_path else mounted_path
+        )
+        container_path = mount.container_path or f"/data/{mount.name}"
+
+        if not local_media_path.exists():
+            raise FileNotFoundError(
+                f"Mounted path '{local_media_path}' does not exist for media mount '{mount.name}'"
+            )
+
+        preview_entries: list[str] = []
+        try:
+            for entry in local_media_path.iterdir():
+                preview_entries.append(entry.name)
+                if len(preview_entries) == 6:
+                    break
+        except PermissionError as exc:
+            CONSOLE.print(
+                f"Warning: Unable to list contents of '{local_media_path}' ({exc}). "
+                "Jellyfin mount may be empty inside the container."
+            )
+        else:
+            if not preview_entries:
+                CONSOLE.print(
+                    f"Warning: Mounted path '{local_media_path}' appears empty. "
+                    "Double-check the NAS share and sub-path configuration."
+                )
+            else:
+                preview = ", ".join(preview_entries[:5])
+                if len(preview_entries) > 5:
+                    preview += ", ..."
+                CONSOLE.print(
+                    f"Mounted path '{local_media_path}' contains entries: {preview}"
+                )
+
+        volume_spec = f"{local_media_path}:{container_path}:ro"
+        volume_args.extend(["-v", volume_spec])
+        CONSOLE.print(
+            f"Exposing '{local_media_path}' to Jellyfin at '{container_path}'"
+        )
+
+    return volume_args

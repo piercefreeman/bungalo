@@ -26,9 +26,9 @@ curl https://raw.githubusercontent.com/piercefreeman/bungalo/refs/heads/main/set
 
 The `nut` module provides support for polling for the current status of UPS systems. It's a widely supported utility so should be supported by most devices; in our case a CyberPower CP1500PFCRM2U.
 
-Bungalo polls `ups@localhost`. The default installation starts NUT in the container. To keep USB access with a dedicated host driver, set `external = true` in `[nut]` after following the [UPS setup and migration guide](docs/ups.md).
+Bungalo polls `ups@localhost`. The default installation starts an unprivileged NUT driver for one CyberPower 0764:0601 device in `bungalo-ups`. To keep USB access with a dedicated host driver, set `external = true` in `[nut]` after following the [UPS setup and migration guide](docs/ups.md).
 
-During steady state operation, we poll for the UPS status from our locally running NUT daemon every 10s. When the total charge dips below the `nut_shutdown_threshold` threshold, we will perform an ssh shutdown into the network devices so they have time to shutdown gracefully without data loss.
+During steady state operation, we poll for the UPS status from our locally running NUT daemon every 10s. When the total charge dips below the `nut.shutdown_threshold` threshold, we will perform an ssh shutdown into the network devices so they have time to shutdown gracefully without data loss.
 
 ### Data Backups
 
@@ -135,7 +135,7 @@ bungalo jellyfin
 
 Mounts are published to the container as read-only volumes so Jellyfin can index them without modifying source data. Provide a NAS-backed `transcode` path (writeable) so temporary transcoding artifacts land off-box; we mount it inside the container at `/cache`. We derive the Slack announcement URL from `[root].self_ip`, falling back to localhost if unset.
 
-**Architecture:** Jellyfin runs via Docker-in-Docker (DinD). When the Bungalo container starts, it launches an inner Docker daemon that Jellyfin uses. This allows Jellyfin to access the NAS shares that Bungalo mounts (via SMB/FUSE) inside the container, solving the sibling-container volume mounting problem. The inner Docker daemon uses the `vfs` storage driver for simplicity and runs in privileged mode.
+Jellyfin runs inside the nested Docker daemon. It mounts the selected media folders read-only and gets write access to its configuration and transcode cache. The image digest is pinned in `bungalo/plugins/jellyfin.py`.
 
 ### Footage Ingest
 
@@ -213,7 +213,7 @@ Enable Home Assistant by setting `enabled = true` in your config:
 
 Bungalo launches Home Assistant Core and [Matter Server](https://github.com/matter-js/python-matter-server) with host networking. Matter Server accepts connections only over IPv4 and IPv6 loopback. Set Home Assistant's Matter URL to `ws://localhost:5580/ws`.
 
-Bluetooth requires BlueZ on the host and a read-only bind mount of `/run/dbus` into both containers in the path from the host to Home Assistant. Recreate older Bungalo containers with the mount below when upgrading.
+Home Assistant receives a filtered D-Bus socket for BlueZ when the host provides its system bus. It runs without privileged mode or network administration capability. [Bluetooth adapter management and recovery are limited](https://www.home-assistant.io/integrations/bluetooth/).
 
 Each Bungalo release pins both images so restarts keep the same versions. To upgrade either image, update its version tag and multi-platform digest in [home_assistant.py](bungalo/plugins/home_assistant.py), then release and deploy Bungalo. Back up both `~/.bungalo/home_assistant/config/` and `~/.bungalo/home_assistant/matter/` before deploying to preserve the configuration and Matter pairings.
 
@@ -277,52 +277,43 @@ make test -- -k test_fully_parameterized_config
 3. The bundled deployment uses privileged mode for nested Docker. See `setup.sh` for the latest command that's run during auto-setup.
 
    ```bash
-   docker rm -f bungalo
+   # For a new installation. Use setup.sh for a release upgrade.
    docker run -d \
      --name bungalo \
      --restart=always \
      --privileged \
      --network host \
-     --device=/dev/bus/usb \
+     --tmpfs /run/bungalo:mode=0700,size=16m,nosuid,nodev,noexec \
      -v ~/.bungalo:/root/.bungalo \
      -v ~/.bungalo/docker:/var/lib/docker \
      -v /dev/bus/usb:/dev/bus/usb \
-     -v /run/dbus:/run/dbus:ro \
-     --cap-add=SYS_ADMIN \
-     --device /dev/fuse \
+     -v /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro \
      bungalo
    ```
 
-   The flags explained:
-   - `--privileged`: Used by the bundled Docker-in-Docker deployment. A standalone NUT driver only needs access to its UPS device.
-   - `--network host`: Allows direct access to host network for SSH operations
-   - `-v /var/run/docker.sock:/var/run/docker.sock`: **No longer needed** - we use Docker-in-Docker for Jellyfin instead of the host daemon
-   - `-v ~/.bungalo:/root/.bungalo`: Mounts your config directory
-   - `-v ~/.bungalo/docker:/var/lib/docker`: Persists the inner Docker daemon's layer cache so container images (Jellyfin, Home Assistant) survive restarts
-   - `-v /dev/bus/usb:/dev/bus/usb`: Mounts USB devices
-   - `-v /run/dbus:/run/dbus:ro` lets Home Assistant communicate with BlueZ via the host system bus.
-   - `--cap-add=SYS_ADMIN` and `--device /dev/fuse`: Required for FUSE mounts (NAS shares)
+### Runtime boundaries
 
-4. Sometimes you'll need to diagnose USB permissions from within Docker. Run with an interactive session:
+Only the outer launcher is privileged. It manages a private Docker daemon, the CIFS mounts and the Tailscale listener. The launcher is trusted with the full configuration and can control the host. Never mount the host Docker socket. The nested daemon stores its cache under `~/.bungalo/docker`. Never start two launchers against that directory.
 
-    ```bash
-    docker run \
-        --privileged \
-        --network host \
-        --device=/dev/bus/usb \
-        -v ~/.bungalo:/root/.bungalo \
-        -v ~/.bungalo/docker:/var/lib/docker \
-        -v /dev/bus/usb:/dev/bus/usb \
-        -v /run/dbus:/run/dbus:ro \
-        --cap-add=SYS_ADMIN \
-        --device /dev/fuse \
-        -it bungalo /bin/bash
-    ```
+| Workload | Access |
+| --- | --- |
+| `bungalo-web` | No network interface except loopback. Receives the listening socket bound to `tailscale0`, the approved client list and read-only status snapshots. Its only worker request is a six-digit code for a pending iCloud task. |
+| `bungalo-worker` | Backup endpoints, media ingest, iCloud, Slack, writable state directories and the mounted photo destination. Keep SFTP keys in `~/.bungalo/ssh` or `/run/backup-ssh` and templates under `~/.bungalo/media_ingest`. |
+| `bungalo-ups` | A single USB device, loopback NUT, power policy, Slack notifications and a private socket for fixed appliance operations. External NUT uses host networking and no USB device. |
+| `bungalo-power` | The appliance key and pinned host keys. Only the UPS container can request a health check or shutdown by device index. [Limit the key on each appliance too](docs/ups.md). |
 
-   Note: The Docker-in-Docker daemon will start automatically via `/entrypoint.sh`. If you want to manually run commands, you can start the daemon with:
-   
-   ```bash
-   dockerd --host=unix:///var/run/docker.sock --storage-driver=vfs &
-   # Wait a few seconds for it to be ready
-   docker ps  # Should work once daemon is running
-   ```
+These workloads run as non-root users with read-only root filesystems, all capabilities dropped and no Docker socket. The launcher stages private configuration in memory. During migration the worker takes ownership of the regular files in its cookie and ingest directories as UID 1000. Back up these directories first. The supervisor retries failed workloads independently. A supervisor or daemon failure restarts the outer container under the Docker restart policy.
+
+Home Assistant, Matter and Jellyfin remain separate host-networked containers. None runs privileged. The dashboard allowlist covers only the Bungalo dashboard and API.
+
+### Upgrade checks
+
+Retain the previous stopped container with automatic restart disabled until the checks pass. Wait for a gap between transfers and confirm mains power before stopping the old launcher. Use the nested daemon for inspection.
+
+```bash
+docker exec bungalo docker ps
+docker exec bungalo docker exec bungalo-ups upsc ups@localhost ups.status
+docker exec bungalo docker exec bungalo-ups upsc ups@localhost battery.charge
+```
+
+Confirm the dashboard works from an approved device and the backup, media and home automation services are healthy. If the checks fail, stop the candidate, restore the previous container name and restart policy, and start it against the same data directory.

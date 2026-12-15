@@ -170,7 +170,7 @@ async def _validate_pair(
     return len(selected), [error for error in results if error is not None]
 
 
-async def main(config: BungaloConfig) -> None:
+async def run_validation(config: BungaloConfig) -> None:
     endpoints_by_nickname = validate_endpoints(config.endpoints.get_all())
     sync_pairs = [SyncPair.model_validate(raw_pair) for raw_pair in config.backups.sync]
 
@@ -270,4 +270,4 @@ async def main(config: BungaloConfig) -> None:
         await asyncio.sleep(interval_seconds)
 
 
-__all__ = ["main"]
+__all__ = ["run_validation"]

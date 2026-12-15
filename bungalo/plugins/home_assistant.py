@@ -151,7 +151,8 @@ async def _start_matter_server(matter_data_dir: Path) -> asyncio.subprocess.Proc
         MATTER_CONTAINER_NAME,
         "--network",
         "host",
-        "--privileged",
+        "--security-opt=no-new-privileges",
+        "--cap-drop=NET_RAW",
         "-e",
         f"TZ={timezone}",
         "-v",
@@ -184,14 +185,15 @@ def _home_assistant_command(
         CONTAINER_NAME,
         "--network",
         "host",
-        "--privileged",
+        "--security-opt=no-new-privileges",
+        "--cap-drop=NET_RAW",
         "-e",
         f"TZ={os.environ.get('TZ', 'UTC')}",
         "-v",
         f"{config_dir}:/config",
-        "-v",
-        "/run/dbus:/run/dbus:ro",
     ]
+    if Path("/run/bungalo/bluez/system_bus_socket").is_socket():
+        docker_cmd.extend(["-v", "/run/bungalo/bluez:/run/dbus:ro"])
     if ha_config.python_automations:
         component = Path(__file__).with_name("bungalo_automations")
         docker_cmd.extend(
@@ -206,7 +208,7 @@ def _home_assistant_command(
     return docker_cmd
 
 
-async def main(config: BungaloConfig) -> None:
+async def run_home_assistant(config: BungaloConfig) -> None:
     """
     Launch the Home Assistant and Matter Server containers via Docker-in-Docker.
 

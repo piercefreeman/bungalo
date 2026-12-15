@@ -22,23 +22,9 @@ RUN apt-get update && apt-get install -y \
     procps \
     docker.io \
     iptables \
-    supervisor \
+    python3 \
+    xdg-dbus-proxy \
     && rm -rf /var/lib/apt/lists/*
-
-# Set up NUT user and permissions
-RUN groupadd -g 999 nut || true && \
-    useradd -r -g nut -u 999 nut || true && \
-    mkdir -p /var/run/nut /var/lib/nut /etc/nut && \
-    chown nut:nut /var/run/nut /var/lib/nut /etc/nut && \
-    chmod 750 /var/run/nut /var/lib/nut /etc/nut
-
-# Our usb devices are owned by root (see ls -la /dev/bus/usb), so we need
-# to add nut to the root group
-RUN usermod -aG root nut
-
-# Remove the default nut files because these will be added during
-# bootstrapping in Python
-RUN rm -rf /etc/nut/nut.conf /etc/nut/ups.conf /etc/nut/upsd.conf /etc/nut/upsd.users
 
 # Change the working directory to the `app` directory
 WORKDIR /app
@@ -47,16 +33,21 @@ WORKDIR /app
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-install-project
+    uv sync --python /usr/bin/python3 --no-dev --frozen --no-install-project
 
 # Copy the project into the image
-ADD . /app
+COPY pyproject.toml uv.lock README.md /app/
+COPY bungalo /app/bungalo
 
 COPY --from=frontend_build /app/frontend/out /app/frontend/out
 
 # Sync the project
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen
+    uv sync --python /usr/bin/python3 --no-dev --frozen
+
+# Bundle the dependency filesystem once. Workloads get read-only application code.
+COPY scripts/bundle.sh /bundle.sh
+RUN sh /bundle.sh
 
 # Create necessary directories
 RUN mkdir -p /root/.bungalo

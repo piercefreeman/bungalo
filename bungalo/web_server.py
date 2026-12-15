@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -6,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.base import RequestResponseEndpoint
 
+from bungalo import ipc
 from bungalo.app_manager import AppManager, TaskNotFoundError
 from bungalo.config.config import RootConfig
 
@@ -20,15 +23,15 @@ class TaskSubmission(BaseModel):
 @router.get("/api/state")
 async def read_state():
     """Return the service and task snapshot without submitted codes."""
-    manager = AppManager.get()
-    return await manager.get_state()
+    if os.environ.get("BUNGALO_ROLE") == "web":
+        return ipc.combined_state()
+    return await AppManager.get().get_state()
 
 
 @router.get("/api/tasks/{task_id}")
 async def read_task(task_id: str):
     """Resolve a dashboard task or return 404."""
-    manager = AppManager.get()
-    state = await manager.get_state()
+    state = await read_state()
     task = next((task for task in state["tasks"] if task["id"] == task_id), None)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -38,10 +41,23 @@ async def read_task(task_id: str):
 @router.post("/api/tasks/{task_id}")
 async def submit_task(task_id: str, submission: TaskSubmission):
     """Deliver a response to the workflow awaiting this task."""
-    manager = AppManager.get()
     try:
-        await manager.submit_task_value(task_id, submission.value)
-    except TaskNotFoundError as exc:  # pragma: no cover - FastAPI handles response
+        if os.environ.get("BUNGALO_ROLE") == "web":
+            code = submission.value.strip()
+            if len(code) != 6 or not code.isascii() or not code.isdigit():
+                raise HTTPException(422, "Enter six digits")
+            if not await ipc.request(
+                ipc.RUN / "worker/verify", UUID(task_id).bytes + code.encode()
+            ):
+                raise TaskNotFoundError(task_id)
+        else:
+            await AppManager.get().submit_task_value(task_id, submission.value)
+    except (OSError, TimeoutError) as exc:
+        raise HTTPException(503, "Verification unavailable") from exc
+    except (
+        TaskNotFoundError,
+        ValueError,
+    ) as exc:  # pragma: no cover - FastAPI handles response
         raise HTTPException(status_code=404, detail="Task not found") from exc
     return {"status": "submitted"}
 
