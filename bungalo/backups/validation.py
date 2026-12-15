@@ -1,9 +1,10 @@
 import asyncio
-import json
 import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
+
+from pydantic import AwareDatetime, StrictInt, TypeAdapter, ValidationError
 
 from bungalo.app_manager import AppManager
 from bungalo.backups.remote import RCloneSync, validate_endpoints
@@ -28,21 +29,23 @@ def _resolve_rclone_path(location: FileLocation) -> str | None:
             return None
 
 
-def _build_object_path(base: str, entry: dict[str, Any]) -> str:
-    base_clean = base.rstrip("/")
-    relative = (entry.get("Path") or "").lstrip("/")
-    name = entry.get("Name")
+class RcloneFile(TypedDict):
+    Path: str
+    Size: StrictInt
+    ModTime: AwareDatetime
 
-    if relative and name and relative == name and base_clean.endswith(name):
-        return base_clean
-    if not relative:
-        return base_clean
-    return f"{base_clean}/{relative}"
+
+_LISTING = TypeAdapter(list[RcloneFile])
+
+
+def _build_object_path(base: str, entry: RcloneFile) -> str:
+    # rclone sync always treats its destination as a directory.
+    return f"{base.rstrip('/')}/{entry['Path'].lstrip('/')}"
 
 
 async def _list_remote_files(
     remote_path: str, config_path: Path, *, extra_args: list[str] | None = None
-) -> list[dict[str, Any]]:
+) -> list[RcloneFile]:
     extra_args = extra_args or []
     process = await asyncio.create_subprocess_exec(
         "rclone",
@@ -65,108 +68,29 @@ async def _list_remote_files(
         )
 
     try:
-        entries = json.loads(stdout.decode() or "[]")
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Failed to parse rclone lsjson output: {exc}") from exc
-
-    if not isinstance(entries, list):
-        raise RuntimeError("Unexpected lsjson output format")
-    return entries
+        return _LISTING.validate_json(stdout)
+    except ValidationError as exc:
+        raise RuntimeError(
+            f"Invalid rclone listing ({exc.error_count()} errors)"
+        ) from None
 
 
-def _format_timedelta_for_rclone(duration: timedelta) -> str:
-    total_seconds = int(duration.total_seconds())
-    return f"{total_seconds}s"
-
-
-def _parse_rclone_time(value: str | None) -> datetime | None:
-    if not value:
-        return None
-
-    cleaned = value
-    if cleaned.endswith("Z"):
-        cleaned = f"{cleaned[:-1]}+00:00"
-
-    if "." in cleaned:
-        prefix, rest = cleaned.split(".", 1)
-        tz_sign_index = max(rest.find("+"), rest.find("-"))
-        if tz_sign_index != -1:
-            frac = rest[:tz_sign_index]
-            tz = rest[tz_sign_index:]
-        else:
-            frac = rest
-            tz = ""
-        frac = (frac + "000000")[:6]
-        cleaned = f"{prefix}.{frac}{tz}"
-
-    try:
-        parsed = datetime.fromisoformat(cleaned)
-    except ValueError:
-        LOGGER.debug("Failed to parse rclone time: %s", value)
-        return None
-
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def _entry_size(entry: dict[str, Any]) -> int:
-    for key in ("Size", "Bytes"):
-        size = entry.get(key)
-        if isinstance(size, int):
-            return size
-    return 0
-
-
-def _reservoir_insert(
-    sample: list[dict[str, Any]],
-    entry: dict[str, Any],
-    sample_size: int,
-    seen_count: int,
-) -> None:
-    if len(sample) < sample_size:
-        sample.append(entry)
-        return
-
-    index = random.randrange(seen_count)
-    if index < sample_size:
-        sample[index] = entry
-
-
-def _sample_files(
-    entries: list[dict[str, Any]], *, now: datetime
-) -> list[dict[str, Any]]:
-    sample: list[dict[str, Any]] = []
-    matches = 0
-    recent = False
-
-    for entry in entries:
-        size = _entry_size(entry)
-        if size <= 0:
-            continue
-
-        mod_time = _parse_rclone_time(entry.get("ModTime"))
-        if mod_time is None or now - mod_time < MIN_EXPECTED_AGE:
-            continue
-
-        # Prefer the last completed day, falling back to older files on quiet shares.
-        if now - mod_time <= PREFERRED_AGE_LIMIT:
-            if not recent:
-                sample.clear()
-                matches = 0
-                recent = True
-        elif recent:
-            continue
-
-        matches += 1
-        _reservoir_insert(sample, entry, SAMPLE_COUNT, matches)
-
-    return sample
+def _sample_files(entries: list[RcloneFile], *, now: datetime) -> list[RcloneFile]:
+    eligible = [
+        entry
+        for entry in entries
+        if entry["Size"] > 0 and now - entry["ModTime"] >= MIN_EXPECTED_AGE
+    ]
+    recent = [
+        entry for entry in eligible if now - entry["ModTime"] <= PREFERRED_AGE_LIMIT
+    ]
+    pool = recent or eligible
+    return random.sample(pool, min(SAMPLE_COUNT, len(pool)))
 
 
 async def _sample_source_files(
     location: FileLocation, *, config_path: Path, now: datetime
-) -> list[dict[str, Any]]:
+) -> list[RcloneFile]:
     source = (
         location.full_path
         if isinstance(location, FilePath)
@@ -180,7 +104,7 @@ async def _sample_source_files(
         config_path,
         extra_args=[
             "--min-age",
-            _format_timedelta_for_rclone(MIN_EXPECTED_AGE),
+            f"{int(MIN_EXPECTED_AGE.total_seconds())}s",
             "--min-size",
             "1B",
             "--no-mimetype",
@@ -228,23 +152,22 @@ async def _validate_pair(
             f"{label}: no non-empty source files at least {MIN_EXPECTED_AGE} old were found"
         ]
 
-    errors: list[str] = []
-    for entry in selected:
+    # Each probe starts an rclone process and opens its own connection.
+    limit = asyncio.Semaphore(4)
+
+    async def check(entry: RcloneFile) -> str | None:
         object_path = _build_object_path(remote_path, entry)
-        entry_label = (
-            entry.get("Path") or entry.get("Name") or entry.get("LocalFullPath")
-        )
-
         try:
-            bytes_read = await _validate_remote_file(object_path, config_path)
+            async with limit:
+                bytes_read = await _validate_remote_file(object_path, config_path)
         except Exception as exc:
-            errors.append(f"{label}: failed to decrypt {entry_label}: {exc}")
-            continue
-
+            return f"{label}: failed to decrypt {entry['Path']}: {exc}"
         if bytes_read <= 0:
-            errors.append(f"{label}: decrypted zero bytes from {entry_label}")
+            return f"{label}: decrypted zero bytes from {entry['Path']}"
+        return None
 
-    return len(selected), errors
+    results = await asyncio.gather(*(check(entry) for entry in selected))
+    return len(selected), [error for error in results if error is not None]
 
 
 async def main(config: BungaloConfig) -> None:
