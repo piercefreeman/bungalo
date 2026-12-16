@@ -62,6 +62,13 @@ def test_sunrise_respects_manual_light_state() -> None:
     }
 
 
+def test_sunrise_starts_at_lowest_working_brightness() -> None:
+    """Regression: BrighterLamp can flash at its previous brightness when given 1."""
+    path = Path(__file__).parents[2] / "plugins/home_assistant_seed/automations.yaml"
+    automation = yaml.safe_load(path.read_text())[0]
+    assert automation["action"][0]["data"]["brightness"] == 2
+
+
 def test_automations_are_opt_in_and_read_only(tmp_path: Path) -> None:
     command = _home_assistant_command(tmp_path, HomeAssistantConfig(), "#home")
     assert not any("bungalo_automations" in arg or "SLACK" in arg for arg in command)

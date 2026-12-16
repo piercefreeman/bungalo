@@ -6,7 +6,7 @@
   alias: "Sunrise Wake-Up Light"
   description: >-
     Gradually turns on a light over 10 minutes, incrementing brightness
-    by 1 point at a time (1→255) while shifting color temperature from
+    from 2 to 255 while shifting color temperature from
     warm candlelight (2000K) to bright daylight (6500K). Uses a
     quadratic curve so the light lingers in warm tones and accelerates
     through cooler temperatures — mimicking a real sunrise.
@@ -22,7 +22,8 @@
       target:
         entity_id: light.bedroom
       data:
-        brightness: 1
+        # BrighterLamp can report brightness 1 while still showing its last brightness.
+        brightness: 2
         color_temp_kelvin: 2000
     - repeat:
         count: 254
